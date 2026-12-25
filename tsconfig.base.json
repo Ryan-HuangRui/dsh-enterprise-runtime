@@ -28,6 +28,12 @@
     // not declaration path aliases, keep each package/vendor source compiled
     // under its own tsconfig boundary.
     "paths": {
+      "@dsh-enterprise/core": ["./packages/enterprise/core/src/index.ts"],
+      "@dsh-enterprise/core/*": ["./packages/enterprise/core/src/*"],
+      "@dsh-enterprise/store-mysql": ["./packages/enterprise/store-mysql/src/index.ts"],
+      "@dsh-enterprise/store-mysql/*": ["./packages/enterprise/store-mysql/src/*"],
+      "@dsh-enterprise/catalog-nacos": ["./packages/enterprise/catalog-nacos/src/index.ts"],
+      "@dsh-enterprise/catalog-nacos/*": ["./packages/enterprise/catalog-nacos/src/*"],
       "@deepseek-ai/dsh-desktop-publisher/*": ["./apps/desktop-publisher/src/*"],
       "@deepseek-ai/dsh-client-script-realm": ["./packages/client/script-realm/src/index.ts"],
       "@deepseek-ai/dsh-client-script-realm/client": ["./packages/client/script-realm/src/client/index.ts"],

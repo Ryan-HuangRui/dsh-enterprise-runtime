@@ -1,0 +1,76 @@
+name: dsh-enterprise-middleware
+
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: ent-local-mysql
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3306:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: ${ENT_LOCAL_MYSQL_ROOT_PASSWORD:-ent_local_root_pw}
+      MYSQL_DATABASE: ${ENT_LOCAL_MYSQL_DB:-ent_runtime}
+      MYSQL_USER: ${ENT_LOCAL_MYSQL_USER:-ent_runtime}
+      MYSQL_PASSWORD: ${ENT_LOCAL_MYSQL_PASSWORD:-ent_local_runtime_pw}
+      TZ: Asia/Shanghai
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --skip-name-resolve
+    volumes:
+      - ent_local_mysql_data:/var/lib/mysql
+      - ../../../packages/enterprise/store-mysql/resources/migrations/001_slice1_core.sql:/docker-entrypoint-initdb.d/01-slice1-core.sql:ro
+      - ./mysql-init/02-dml-grants.sql:/docker-entrypoint-initdb.d/02-dml-grants.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7.2-alpine
+    container_name: ent-local-redis
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6379:6379"
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - ent_local_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  nacos:
+    image: nacos/nacos-server:v3.0.1
+    container_name: ent-local-nacos
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8848:8848"
+      - "127.0.0.1:9848:9848"
+      - "127.0.0.1:18080:8080"
+    environment:
+      MODE: standalone
+      JVM_XMS: 256m
+      JVM_XMX: 512m
+      JVM_XMN: 128m
+      NACOS_AUTH_ENABLE: "false"
+      NACOS_AUTH_ADMIN_ENABLE: "false"
+      NACOS_AUTH_CONSOLE_ENABLE: "false"
+      NACOS_AUTH_TOKEN: ${ENT_LOCAL_NACOS_AUTH_TOKEN:-ZW50LWxvY2FsLW5hY29zLWF1dGgtc2VjcmV0LWtleS0yMDI2LTAx}
+      NACOS_AUTH_IDENTITY_KEY: ${ENT_LOCAL_NACOS_IDENTITY_KEY:-ent_local_identity}
+      NACOS_AUTH_IDENTITY_VALUE: ${ENT_LOCAL_NACOS_IDENTITY_VALUE:-ent_local_identity_val}
+      TZ: Asia/Shanghai
+    volumes:
+      - ent_local_nacos_data:/home/nacos/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/v3/console/health/readiness | grep -q '\"code\":0'"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+volumes:
+  ent_local_mysql_data:
+  ent_local_redis_data:
+  ent_local_nacos_data:

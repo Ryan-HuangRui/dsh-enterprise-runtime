@@ -1,0 +1,175 @@
+/** Shared enterprise domain records, snapshots, and API DTOs. */
+
+import type { EnterpriseErrorDetail } from './errors.ts'
+import type { PublicProfileSummary } from './profiles.ts'
+import type { PrincipalType } from './tenant.ts'
+
+/** Lifecycle states for an enterprise runtime session. */
+export type EnterpriseSessionStatus = 'PROVISIONING' | 'ACTIVE' | 'STALE' | 'CLOSED'
+
+/** Lifecycle states for an enterprise runtime turn. */
+export type EnterpriseTurnStatus =
+  | 'ACCEPTED'
+  | 'RUNNING'
+  | 'WAITING_APPROVAL'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'CANCELLED'
+
+/** Client-selected versioned model route for session creation. */
+export interface ModelSelection {
+  readonly routeRef: string
+  readonly configVersion: string
+  readonly model: string
+  readonly reasoningEffort?: 'low' | 'medium' | 'high'
+}
+
+/** Client-selected versioned MCP server binding for session creation. */
+export interface McpBindingSelection {
+  readonly serverRef: string
+  readonly configVersion: string
+}
+
+/** Sanitized frozen model configuration stored on a session (zero credentials or URLs). */
+export interface FrozenModelSnapshot extends ModelSelection {
+  readonly provider: string
+  readonly configurationHash: string
+}
+
+/** Sanitized frozen MCP tool summary stored on a session. */
+export interface FrozenMcpToolSummary {
+  readonly publicName: string
+  readonly rawName: string
+  readonly description: string
+}
+
+/** Sanitized frozen MCP binding stored on a session (zero credentials or URLs). */
+export interface FrozenMcpSnapshot {
+  readonly serverRef: string
+  readonly configVersion: string
+  readonly connectionConfigurationHash: string
+  readonly toolCatalogHash: string
+  readonly toolCount: number
+  readonly tools: readonly FrozenMcpToolSummary[]
+}
+
+/** Complete sanitized snapshot frozen at session creation time. */
+export interface FrozenSessionSnapshot {
+  readonly profileId: string
+  readonly profileVersion: string
+  readonly model: FrozenModelSnapshot
+  readonly mcpServers: readonly FrozenMcpSnapshot[]
+}
+
+/** Durable enterprise session metadata record. */
+export interface EnterpriseSessionRecord {
+  readonly sessionId: string
+  readonly tenantId: string
+  readonly workspaceId: string
+  readonly ownerSubject: string
+  readonly principalType: PrincipalType
+  readonly profileId: string
+  readonly profileVersion: string
+  readonly status: EnterpriseSessionStatus
+  readonly activeTurnId: string | null
+  readonly nextSequence: number
+  readonly correlationContext: Readonly<Record<string, unknown>> | null
+  readonly frozenSnapshot: FrozenSessionSnapshot
+  readonly snapshotHash: string
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+/** Tool call evidence summary included in terminal turn results. */
+export interface TurnToolCallSummary {
+  readonly callId: string
+  readonly name: string
+  readonly arguments: Readonly<Record<string, unknown>>
+  readonly status: 'completed' | 'failed'
+  readonly result: unknown
+}
+
+/** Token usage summary recorded on terminal turn completion. */
+export interface TurnUsageSummary {
+  readonly inputTokens: number
+  readonly outputTokens: number
+  readonly totalTokens: number
+}
+
+/** Terminal turn result persisted in `ent_turn.final_result` and returned by sync `/chat`. */
+export interface TurnResult {
+  readonly sessionId: string
+  readonly turnId: string
+  readonly status: 'COMPLETED' | 'FAILED' | 'CANCELLED'
+  readonly output: {
+    readonly finalMessage: string
+    readonly structuredOutput: Readonly<Record<string, unknown>> | null
+  }
+  readonly evidence: {
+    readonly requestId: string
+    readonly eventsFromSeq: number | null
+    readonly eventsToSeq: number | null
+    readonly toolCalls: readonly TurnToolCallSummary[]
+    readonly usage: TurnUsageSummary
+  }
+  readonly error: EnterpriseErrorDetail | null
+  readonly startedAt: string
+  readonly completedAt: string
+}
+
+/** Durable enterprise turn record. */
+export interface EnterpriseTurnRecord {
+  readonly turnId: string
+  readonly sessionId: string
+  readonly tenantId: string
+  readonly idempotencyKey: string
+  readonly requestHash: string
+  readonly requestId: string
+  readonly status: EnterpriseTurnStatus
+  readonly inputMessageId: string
+  readonly inputPayload: Readonly<Record<string, unknown>>
+  readonly finalResult: TurnResult | null
+  readonly errorCode: string | null
+  readonly errorDetail: EnterpriseErrorDetail | null
+  readonly startedAt: string | null
+  readonly completedAt: string | null
+  readonly eventStartSequence: number | null
+  readonly eventEndSequence: number | null
+  readonly cancelRequestedAt: string | null
+  readonly createdAt: string
+}
+
+/** Sanitized public model route summary advertised by `/v1/capabilities`. */
+export interface PublicModelRoute {
+  readonly routeRef: string
+  readonly configVersion: string
+  readonly provider: string
+  readonly models: readonly string[]
+  readonly reasoningEfforts: readonly ('low' | 'medium' | 'high')[]
+}
+
+/** Sanitized public MCP server summary advertised by `/v1/capabilities`. */
+export interface PublicMcpServer {
+  readonly serverRef: string
+  readonly configVersion: string
+  readonly transport: 'streamable-http'
+}
+
+/** Sanitized capabilities response returned by `GET /v1/capabilities`. */
+export interface CapabilitiesDto {
+  readonly runtimeProvider: string
+  readonly runtimeVersion: string
+  readonly profiles: readonly PublicProfileSummary[]
+  readonly modelRoutes: readonly PublicModelRoute[]
+  readonly mcpServers: readonly PublicMcpServer[]
+}
+
+/** Stable SSE / event-page projection item. */
+export interface RuntimeEventDto {
+  readonly sessionId: string
+  readonly turnId: string | null
+  readonly sequence: number
+  readonly type: string
+  readonly time: string
+  readonly data: Readonly<Record<string, unknown>>
+}

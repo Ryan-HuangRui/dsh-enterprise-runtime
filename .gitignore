@@ -49,6 +49,7 @@ apps/cli/docs/
 worktrees/
 .agents/worktrees/
 .typert-*/
+.local/
 native/system/test/bin/
 
 # Generated company-signed CUA release record.
