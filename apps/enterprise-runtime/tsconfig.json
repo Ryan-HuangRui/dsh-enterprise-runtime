@@ -1,0 +1,31 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "lib/types"
+  },
+  "include": ["src"],
+  "references": [
+    { "path": "../../vendor/cosmokit" },
+    { "path": "../../vendor/cordis" },
+    { "path": "../../packages/util/brand" },
+    { "path": "../../packages/core/scope" },
+    { "path": "../../packages/core/session" },
+    { "path": "../../packages/core/session-store" },
+    { "path": "../../packages/session/session-persistence" },
+    { "path": "../../packages/session/session-data-persisted" },
+    { "path": "../../packages/session/session-projection" },
+    { "path": "../../packages/core/system-prompt" },
+    { "path": "../../packages/core/tools" },
+    { "path": "../../packages/core/tool-registry-native" },
+    { "path": "../../packages/skill/skill" },
+    { "path": "../../packages/llm/llm" },
+    { "path": "../../packages/llm/llm-pi-ai" },
+    { "path": "../../packages/core/agent" },
+    { "path": "../../packages/core/agent-loop" },
+    { "path": "../../packages/host/webserver" },
+    { "path": "../../packages/enterprise/core" },
+    { "path": "../../packages/enterprise/store-mysql" },
+    { "path": "../../packages/enterprise/catalog-nacos" }
+  ]
+}

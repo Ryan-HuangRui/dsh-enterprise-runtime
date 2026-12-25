@@ -23,7 +23,7 @@ declare module '@deepseek-ai/cordis' {
 /** Injectable MySQL 8 pool for externally provisioned enterprise runtime tables. */
 export class EnterpriseMysql extends Service {
   readonly pool: Pool
-  #closed = false
+  private readonly state = { closed: false }
 
   constructor(ctx: Context, config: EnterpriseMysqlConfig) {
     super(ctx, 'enterpriseMysql')
@@ -91,8 +91,8 @@ export class EnterpriseMysql extends Service {
 
   /** Close the MySQL pool idempotently. */
   async close(): Promise<void> {
-    if (this.#closed) return
-    this.#closed = true
+    if (this.state.closed) return
+    this.state.closed = true
     await this.pool.end()
   }
 }

@@ -94,7 +94,7 @@ const claimsSchema = z.object({
 
 /** Standard JWT AuthProvider supporting HS256 and RS256 verification via `jose`. */
 export class JwtAuthProvider extends AuthProvider {
-  readonly #keyPromise: Promise<Uint8Array | CryptoKey>
+  private readonly keyPromise: Promise<Uint8Array | CryptoKey>
 
   constructor(
     ctx: Context,
@@ -105,9 +105,9 @@ export class JwtAuthProvider extends AuthProvider {
       if (config.hs256Secret.length < 16) {
         throw new Error('JwtAuthProvider HS256 secret must be at least 16 characters')
       }
-      this.#keyPromise = Promise.resolve(new TextEncoder().encode(config.hs256Secret))
+      this.keyPromise = Promise.resolve(new TextEncoder().encode(config.hs256Secret))
     } else {
-      this.#keyPromise = importSPKI(config.publicKeyPem, 'RS256')
+      this.keyPromise = importSPKI(config.publicKeyPem, 'RS256')
     }
   }
 
@@ -115,7 +115,7 @@ export class JwtAuthProvider extends AuthProvider {
     const token = extractBearerToken(request)
     let payload: JWTPayload
     try {
-      const key = await this.#keyPromise
+      const key = await this.keyPromise
       const verified = await jwtVerify(token, key, {
         algorithms: [this.config.algorithm],
         issuer: this.config.issuer,

@@ -206,8 +206,10 @@ declare module '@deepseek-ai/cordis' {
 /** Live Nacos-backed enterprise Catalog service (`ctx.enterpriseCatalog`). */
 export class EnterpriseCatalogService extends Service {
   readonly generations = new EnterpriseCatalogGenerations()
-  #unsubscribe: (() => void) | undefined
-  #closed = false
+  private readonly state: { unsubscribe: (() => void) | undefined; closed: boolean } = {
+    unsubscribe: undefined,
+    closed: false,
+  }
 
   constructor(ctx: Context, private readonly client: NacosConfigClient) {
     super(ctx, 'enterpriseCatalog')
@@ -221,8 +223,8 @@ export class EnterpriseCatalogService extends Service {
     if (accepted.kind === 'rejected') {
       throw new Error(`Initial enterprise catalog rejected: ${accepted.code}`)
     }
-    if (this.#closed) return
-    this.#unsubscribe = this.client.subscribe(
+    if (this.state.closed) return
+    this.state.unsubscribe = this.client.subscribe(
       (content) => {
         const result = this.generations.accept(content)
         if (result.kind === 'rejected') {
@@ -239,10 +241,10 @@ export class EnterpriseCatalogService extends Service {
 
   /** Stop polling and close the underlying Nacos client. */
   async close(): Promise<void> {
-    if (this.#closed) return
-    this.#closed = true
-    this.#unsubscribe?.()
-    this.#unsubscribe = undefined
+    if (this.state.closed) return
+    this.state.closed = true
+    this.state.unsubscribe?.()
+    this.state.unsubscribe = undefined
     await this.client.close()
   }
 }

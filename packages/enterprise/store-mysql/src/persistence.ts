@@ -68,12 +68,27 @@ interface EventRow extends RowDataPacket {
 export class MysqlSessionPersistence extends SessionPersistence {
   static inject = ['enterpriseMysql']
 
-  readonly #writers = new Map<string, MysqlSessionHandle>()
+  private readonly writers = new Map<string, MysqlSessionHandle>()
 
   constructor(ctx: Context) {
     super(ctx)
+    ctx.on('session/event', (session, event) => {
+      const handle = this.writers.get(session.id)
+      if (handle === undefined) return
+      void handle.append([event]).catch((error: unknown) => {
+        ctx.logger.error(`enterprise-mysql persistence append failed for ${session.id}: ${error instanceof Error ? error.message : String(error)}`)
+      })
+    })
+    ctx.on('session/flush', session => this.writers.get(session.id)?.flush())
+    ctx.on('session/disposed', (session) => {
+      const handle = this.writers.get(session.id)
+      if (handle === undefined) return
+      void handle.close().catch((error: unknown) => {
+        ctx.logger.error(`enterprise-mysql handle close failed for ${session.id}: ${error instanceof Error ? error.message : String(error)}`)
+      })
+    })
     ctx.effect(() => async () => {
-      await Promise.allSettled([...this.#writers.values()].map(handle => handle.close()))
+      await Promise.allSettled([...this.writers.values()].map(handle => handle.close()))
     }, 'enterprise-mysql-session-persistence: close active handles')
   }
 
@@ -92,7 +107,7 @@ export class MysqlSessionPersistence extends SessionPersistence {
     if (!materialized.isSeeded && inheritedCount !== 0) {
       throw new Error(`unseeded session "${materialized.id}" must have inheritedEventCount 0`)
     }
-    if (this.#writers.has(materialized.id)) {
+    if (this.writers.has(materialized.id)) {
       throw new SessionAlreadyExistsError(materialized.id)
     }
 
@@ -210,9 +225,9 @@ export class MysqlSessionPersistence extends SessionPersistence {
       'write',
       incarnation,
       materializedSeed.length,
-      () => { this.#writers.delete(materialized.id) },
+      () => { this.writers.delete(materialized.id) },
     )
-    this.#writers.set(materialized.id, handle)
+    this.writers.set(materialized.id, handle)
     return handle
   }
 
@@ -222,7 +237,7 @@ export class MysqlSessionPersistence extends SessionPersistence {
     options?: SessionPersistenceOpenOptions,
   ): Promise<SessionHandle> {
     options?.signal?.throwIfAborted()
-    if (access === 'write' && this.#writers.has(id)) {
+    if (access === 'write' && this.writers.has(id)) {
       throw new SessionAlreadyOwnedError(id)
     }
 
@@ -285,14 +300,14 @@ export class MysqlSessionPersistence extends SessionPersistence {
       'write',
       incarnation,
       opened.nextSeq,
-      () => { this.#writers.delete(id) },
+      () => { this.writers.delete(id) },
     )
-    this.#writers.set(id, handle)
+    this.writers.set(id, handle)
     return handle
   }
 
   override async flush(): Promise<void> {
-    const handles = [...this.#writers.values()]
+    const handles = [...this.writers.values()]
     const settled = await Promise.allSettled(handles.map(handle => handle.flush()))
     const errors: unknown[] = settled
       .filter((item): item is PromiseRejectedResult => item.status === 'rejected')

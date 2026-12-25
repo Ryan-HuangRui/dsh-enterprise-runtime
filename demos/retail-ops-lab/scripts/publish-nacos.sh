@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Render enterprise-runtime-v1 YAML into gitignored .local/enterprise/
+# and publish it to local Nacos 3 (namespace=ent-local).
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+LOCAL_DIR="${REPO_ROOT}/.local/enterprise"
+ENV_FILE="${LOCAL_DIR}/.env.local"
+
+if [[ -f "${ENV_FILE}" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "${ENV_FILE}"
+  set +a
+fi
+
+mkdir -p "${LOCAL_DIR}"
+
+NACOS_SERVER_ADDR="${ENT_NACOS_SERVER_ADDR:-http://127.0.0.1:8848}"
+NACOS_CONSOLE_ADDR="${ENT_NACOS_CONSOLE_ADDR:-http://127.0.0.1:18080}"
+NACOS_NAMESPACE="${ENT_NACOS_NAMESPACE:-ent-local}"
+NACOS_GROUP="${ENT_NACOS_GROUP:-DEFAULT_GROUP}"
+NACOS_DATA_ID="${ENT_NACOS_DATA_ID:-enterprise-runtime-local.yml}"
+
+HTTP_HOST="${ENT_LOCAL_HTTP_HOST:-127.0.0.1}"
+HTTP_PORT="${ENT_LOCAL_HTTP_PORT:-8080}"
+
+JWT_ISSUER="${ENT_LOCAL_JWT_ISSUER:-dsh-enterprise-local}"
+JWT_AUDIENCE="${ENT_LOCAL_JWT_AUDIENCE:-dsh-enterprise-runtime}"
+JWT_SECRET="${ENT_LOCAL_JWT_SECRET:-ent-local-hs256-jwt-secret-key-2026}"
+
+MYSQL_USER="${ENT_LOCAL_MYSQL_USER:-ent_runtime}"
+MYSQL_PASSWORD="${ENT_LOCAL_MYSQL_PASSWORD:-ent_local_runtime_pw}"
+MYSQL_HOST="${ENT_LOCAL_MYSQL_HOST:-127.0.0.1}"
+MYSQL_PORT="${ENT_LOCAL_MYSQL_PORT:-3306}"
+MYSQL_DB="${ENT_LOCAL_MYSQL_DB:-ent_runtime}"
+MYSQL_URI="mysql://${MYSQL_USER}:${MYSQL_PASSWORD}@${MYSQL_HOST}:${MYSQL_PORT}/${MYSQL_DB}"
+
+MODEL_ROUTE_REF="${ENT_LOCAL_MODEL_ROUTE_REF:-deepseek-main}"
+MODEL_CONFIG_VERSION="${ENT_LOCAL_MODEL_CONFIG_VERSION:-v1}"
+MODEL_PROVIDER="${ENT_LOCAL_MODEL_PROVIDER:-deepseek}"
+MODEL_BASE_URL="${ENT_LOCAL_MODEL_BASE_URL:-http://127.0.0.1:18088/v1}"
+MODEL_NAME="${ENT_LOCAL_MODEL_NAME:-deepseek-flash}"
+MODEL_API_KEY="${ENT_LOCAL_MODEL_API_KEY:-ent-local-mock-model-key}"
+
+LOGS_MCP_PORT="${ENT_LAB_LOGS_MCP_PORT:-19001}"
+METRICS_MCP_PORT="${ENT_LAB_METRICS_MCP_PORT:-19002}"
+LOGS_MCP_TOKEN="${ENT_LAB_LOGS_MCP_TOKEN:-ent-local-mcp-logs-token}"
+
+DEPLOYMENT_FILE="${LOCAL_DIR}/${NACOS_DATA_ID}"
+
+cat > "${DEPLOYMENT_FILE}" <<EOF
+enterpriseDeploymentVersion: enterprise-runtime-v1
+runtime:
+  http:
+    host: ${HTTP_HOST}
+    port: ${HTTP_PORT}
+    heartbeatIntervalMs: 15000
+    eventPageSize: 200
+    maxRequestBodyBytes: 1048576
+  auth:
+    mode: jwt
+    algorithm: HS256
+    issuer: ${JWT_ISSUER}
+    audience: ${JWT_AUDIENCE}
+    hs256Secret: ${JWT_SECRET}
+  mysql:
+    uri: ${MYSQL_URI}
+    connectionLimit: 10
+    migrateOnStart: false
+  execution:
+    maxActiveTurns: 16
+    eventWatchPageSize: 100
+  mcp:
+    discoveryTimeoutMs: 10000
+    maxToolsPerServer: 100
+    maxTotalToolsPerSession: 200
+    maxSchemaBytes: 262144
+  catalog:
+    catalogVersion: enterprise-catalog-v1
+    modelRoutes:
+      ${MODEL_ROUTE_REF}:
+        configVersion: ${MODEL_CONFIG_VERSION}
+        provider: ${MODEL_PROVIDER}
+        baseURL: ${MODEL_BASE_URL}
+        allowedModels:
+          - ${MODEL_NAME}
+        reasoningEfforts: []
+        auth:
+          headers:
+            Authorization: Bearer ${MODEL_API_KEY}
+    mcpServers:
+      logs:
+        configVersion: v1
+        transport: streamable-http
+        url: http://127.0.0.1:${LOGS_MCP_PORT}/mcp
+        connectTimeoutMs: 5000
+        toolCallTimeoutMs: 15000
+        auth:
+          headers:
+            Authorization: Bearer ${LOGS_MCP_TOKEN}
+      metrics:
+        configVersion: v1
+        transport: streamable-http
+        url: http://127.0.0.1:${METRICS_MCP_PORT}/mcp
+        connectTimeoutMs: 5000
+        toolCallTimeoutMs: 15000
+        auth:
+          headers: {}
+EOF
+
+chmod 600 "${DEPLOYMENT_FILE}"
+
+curl -sS -X POST "${NACOS_CONSOLE_ADDR}/v3/console/core/namespace" \
+  --data-urlencode "customNamespaceId=${NACOS_NAMESPACE}" \
+  --data-urlencode "namespaceName=${NACOS_NAMESPACE}" \
+  --data-urlencode "namespaceDesc=DSH Enterprise Runtime local namespace" >/dev/null 2>&1 || true
+
+PUBLISH_BODY="$(curl -sS -w "\n%{http_code}" -X POST "${NACOS_SERVER_ADDR}/nacos/v3/admin/cs/config" \
+  --data-urlencode "namespaceId=${NACOS_NAMESPACE}" \
+  --data-urlencode "groupName=${NACOS_GROUP}" \
+  --data-urlencode "dataId=${NACOS_DATA_ID}" \
+  --data-urlencode "type=yaml" \
+  --data-urlencode "content@${DEPLOYMENT_FILE}")"
+HTTP_CODE="$(echo "${PUBLISH_BODY}" | tail -n 1)"
+RESPONSE_JSON="$(echo "${PUBLISH_BODY}" | sed '$d')"
+
+if [[ "${HTTP_CODE}" != "200" ]] || ! echo "${RESPONSE_JSON}" | grep -q '"code":0'; then
+  echo "Failed to publish Nacos config (HTTP ${HTTP_CODE}): ${RESPONSE_JSON}" >&2
+  exit 1
+fi
+
+VERIFY_JSON=""
+for _ in 1 2 3 4 5; do
+  VERIFY_JSON="$(curl -fsS --get "${NACOS_SERVER_ADDR}/nacos/v3/client/cs/config" \
+    --data-urlencode "namespaceId=${NACOS_NAMESPACE}" \
+    --data-urlencode "groupName=${NACOS_GROUP}" \
+    --data-urlencode "dataId=${NACOS_DATA_ID}" 2>/dev/null || true)"
+  if echo "${VERIFY_JSON}" | grep -q '"code":0'; then
+    break
+  fi
+  sleep 0.5
+done
+
+if ! echo "${VERIFY_JSON}" | grep -q '"code":0'; then
+  echo "Nacos v3 client API verification failed: ${VERIFY_JSON}" >&2
+  exit 1
+fi
+
+echo "Published ${NACOS_DATA_ID} (namespace=${NACOS_NAMESPACE}, model=${MODEL_ROUTE_REF}@${MODEL_CONFIG_VERSION}, mcps=logs+metrics) to ${NACOS_SERVER_ADDR}"

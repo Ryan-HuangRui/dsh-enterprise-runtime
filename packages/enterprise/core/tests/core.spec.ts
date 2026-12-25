@@ -33,7 +33,7 @@ describe('@dsh-enterprise/core', () => {
       hs256Secret: secret,
     })
 
-    const tenant = await auth.verify(new Request('http://local/v1/sessions', {
+    const tenant = await ctx.enterpriseAuth.verify(new Request('http://local/v1/sessions', {
       headers: { authorization: `Bearer ${token}` },
     }))
     expect(tenant).toEqual({
@@ -95,7 +95,7 @@ describe('@dsh-enterprise/core', () => {
   it('registers built-in ops_rca and eval_runner Profiles and supports effect-scoped custom Profiles', async () => {
     const ctx = new Context()
     const profiles = new ProfileRegistry(ctx)
-    expect(profiles.listPublic().map(p => p.id)).toEqual(['ops_rca', 'eval_runner'])
+    expect(ctx.enterpriseProfiles.listPublic().map(p => p.id)).toEqual(['ops_rca', 'eval_runner'])
 
     const evalProfile = profiles.require('eval_runner')
     expect(evalProfile.memory).toEqual({ readEnabled: false, writeEnabled: false })

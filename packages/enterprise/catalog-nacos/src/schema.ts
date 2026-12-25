@@ -67,13 +67,13 @@ export const enterpriseDeploymentSchema = z.object({
   enterpriseDeploymentVersion: z.literal('enterprise-runtime-v1'),
   runtime: z.object({
     http: z.object({
-      host: nonEmpty.default('0.0.0.0'),
+      host: nonEmpty.default('127.0.0.1'),
       port: z.number().int().min(0).max(65_535).default(8080),
       heartbeatIntervalMs: z.number().int().min(100).default(15_000),
       eventPageSize: z.number().int().min(1).max(1_000).default(200),
       maxRequestBodyBytes: z.number().int().positive().default(1024 * 1024),
     }).strict().default({
-      host: '0.0.0.0',
+      host: '127.0.0.1',
       port: 8080,
       heartbeatIntervalMs: 15_000,
       eventPageSize: 200,

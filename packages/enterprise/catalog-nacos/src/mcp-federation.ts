@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { Client, StreamableHTTPClientTransport, type Tool } from '@modelcontextprotocol/client'
-import { assertSupportedJsonSchema, type JsonSchemaNode, type ToolDefinition } from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import {
   EnterpriseError,
   type FrozenMcpSnapshot,
@@ -236,8 +236,17 @@ export class EnterpriseMcpFederation extends Service {
 }
 
 function normalizeInputSchema(tool: Tool, serverRef: string, maxSchemaBytes: number): Record<string, unknown> {
-  const schema = tool.inputSchema as unknown as JsonSchemaNode
-  const serialized = JSON.stringify(schema)
+  const raw: unknown = tool.inputSchema
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw) || !('type' in raw) || raw.type !== 'object') {
+    throw new EnterpriseError(
+      'MCP_DISCOVERY_FAILED',
+      `MCP tool "${serverRef}/${tool.name}" exposes a non-object inputSchema`,
+      false,
+    )
+  }
+  const cloned = structuredClone(raw) as Record<string, unknown>
+  delete cloned.$schema
+  const serialized = JSON.stringify(cloned)
   if (Buffer.byteLength(serialized, 'utf8') > maxSchemaBytes) {
     throw new EnterpriseError(
       'PROFILE_INPUT_INVALID',
@@ -245,16 +254,7 @@ function normalizeInputSchema(tool: Tool, serverRef: string, maxSchemaBytes: num
       false,
     )
   }
-  try {
-    assertSupportedJsonSchema(schema)
-  } catch {
-    throw new EnterpriseError(
-      'MCP_DISCOVERY_FAILED',
-      `MCP tool "${serverRef}/${tool.name}" exposes an unsupported JSON schema`,
-      false,
-    )
-  }
-  return structuredClone(tool.inputSchema) as Record<string, unknown>
+  return cloned
 }
 
 function buildToolDefinition(

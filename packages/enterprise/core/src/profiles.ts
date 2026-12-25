@@ -136,12 +136,12 @@ declare module '@deepseek-ai/cordis' {
 
 /** Extensible registry of declarative enterprise scenario Profiles (`ctx.enterpriseProfiles`). */
 export class ProfileRegistry extends Service {
-  readonly #profiles = new Map<string, ProfileSpec>()
+  private readonly profiles = new Map<string, ProfileSpec>()
 
   constructor(ctx: Context, initialProfiles: readonly ProfileSpec[] = BUILTIN_PROFILES) {
     super(ctx, 'enterpriseProfiles')
     for (const profile of initialProfiles) {
-      this.#profiles.set(profile.id, profile)
+      this.profiles.set(profile.id, profile)
     }
   }
 
@@ -151,12 +151,12 @@ export class ProfileRegistry extends Service {
    * @returns disposer removing this registration.
    */
   register(profile: ProfileSpec): () => void {
-    if (this.#profiles.has(profile.id)) {
+    if (this.profiles.has(profile.id)) {
       throw new Error(`Profile "${profile.id}" is already registered`)
     }
-    this.#profiles.set(profile.id, profile)
+    this.profiles.set(profile.id, profile)
     const dispose = this.ctx.effect(() => () => {
-      if (this.#profiles.get(profile.id) === profile) this.#profiles.delete(profile.id)
+      if (this.profiles.get(profile.id) === profile) this.profiles.delete(profile.id)
     }, `enterprise-profile:${profile.id}`)
     return () => { void dispose() }
   }
@@ -168,7 +168,7 @@ export class ProfileRegistry extends Service {
    * @throws {EnterpriseError} with `PROFILE_NOT_FOUND` when absent.
    */
   require(profileId: string): ProfileSpec {
-    const profile = this.#profiles.get(profileId)
+    const profile = this.profiles.get(profileId)
     if (profile === undefined) {
       throw new EnterpriseError('PROFILE_NOT_FOUND', `Profile "${profileId}" is not registered`, false)
     }
@@ -177,7 +177,7 @@ export class ProfileRegistry extends Service {
 
   /** Return sanitized summaries of all registered Profiles in registration order. */
   listPublic(): readonly PublicProfileSummary[] {
-    return [...this.#profiles.values()].map(profile => Object.freeze({
+    return [...this.profiles.values()].map(profile => Object.freeze({
       id: profile.id,
       version: profile.version,
       description: profile.description,
