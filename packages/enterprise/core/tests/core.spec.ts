@@ -92,10 +92,10 @@ describe('@dsh-enterprise/core', () => {
     await ctx.fiber.dispose()
   })
 
-  it('registers built-in ops_rca and eval_runner Profiles and supports effect-scoped custom Profiles', async () => {
+  it('registers built-in ops_rca, eval_runner, and ops_patrol Profiles and supports effect-scoped custom Profiles', async () => {
     const ctx = new Context()
     const profiles = new ProfileRegistry(ctx)
-    expect(ctx.enterpriseProfiles.listPublic().map(p => p.id)).toEqual(['ops_rca', 'eval_runner'])
+    expect(ctx.enterpriseProfiles.listPublic().map(p => p.id)).toEqual(['ops_rca', 'eval_runner', 'ops_patrol'])
 
     const evalProfile = profiles.require('eval_runner')
     expect(evalProfile.memory).toEqual({ readEnabled: false, writeEnabled: false })
@@ -112,10 +112,10 @@ describe('@dsh-enterprise/core', () => {
     }
 
     const custom: ProfileSpec = {
-      id: 'ops_patrol',
+      id: 'ops_custom_demo',
       version: '1.0.0',
-      description: 'Scheduled patrol',
-      systemPrompt: 'Patrol stores',
+      description: 'Custom scenario',
+      systemPrompt: 'Custom prompt',
       allowedPrincipalTypes: ['service'],
       mcp: { mode: 'optional', maxServers: 4 },
       output: { mode: 'free_text' },
@@ -124,9 +124,9 @@ describe('@dsh-enterprise/core', () => {
       sandbox: { enabled: true },
     }
     const dispose = profiles.register(custom)
-    expect(profiles.require('ops_patrol').id).toBe('ops_patrol')
+    expect(profiles.require('ops_custom_demo').id).toBe('ops_custom_demo')
     dispose()
-    expect(() => profiles.require('ops_patrol')).toThrow(EnterpriseError)
+    expect(() => profiles.require('ops_custom_demo')).toThrow(EnterpriseError)
     await ctx.fiber.dispose()
   })
 

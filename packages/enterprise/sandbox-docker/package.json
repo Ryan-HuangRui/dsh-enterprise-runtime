@@ -1,0 +1,31 @@
+{
+  "name": "@dsh-enterprise/sandbox-docker",
+  "description": "Network-isolated (--network=none, --read-only, non-root) ephemeral Docker Python sandbox Seam and run_sandbox_python tool",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/types/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./src/*": "./src/*",
+    "./package.json": "./package.json"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@dsh-enterprise/catalog-nacos": "workspace:*",
+    "@dsh-enterprise/context-redis": "workspace:*",
+    "@dsh-enterprise/core": "workspace:*"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "workspace:~",
+    "@deepseek-ai/dsh-tools": "workspace:*"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "workspace:~",
+    "@deepseek-ai/dsh-tools": "workspace:*"
+  }
+}

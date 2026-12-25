@@ -21,7 +21,8 @@ services:
       - ent_local_mysql_data:/var/lib/mysql
       - ../../../packages/enterprise/store-mysql/resources/migrations/001_slice1_core.sql:/docker-entrypoint-initdb.d/01-slice1-core.sql:ro
       - ../../../packages/enterprise/store-mysql/resources/migrations/002_slice2_governance.sql:/docker-entrypoint-initdb.d/02-slice2-governance.sql:ro
-      - ./mysql-init/02-dml-grants.sql:/docker-entrypoint-initdb.d/03-dml-grants.sql:ro
+      - ../../../packages/enterprise/store-mysql/resources/migrations/003_slice3_ops_memory.sql:/docker-entrypoint-initdb.d/03-slice3-ops-memory.sql:ro
+      - ./mysql-init/02-dml-grants.sql:/docker-entrypoint-initdb.d/04-dml-grants.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
       interval: 5s

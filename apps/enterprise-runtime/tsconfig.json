@@ -19,6 +19,8 @@
     { "path": "../../packages/core/tools" },
     { "path": "../../packages/core/tool-registry-native" },
     { "path": "../../packages/skill/skill" },
+    { "path": "../../packages/spill/spill" },
+    { "path": "../../packages/spill/spill-policy" },
     { "path": "../../packages/llm/llm" },
     { "path": "../../packages/llm/llm-pi-ai" },
     { "path": "../../packages/core/agent" },
@@ -27,6 +29,9 @@
     { "path": "../../packages/enterprise/core" },
     { "path": "../../packages/enterprise/store-mysql" },
     { "path": "../../packages/enterprise/catalog-nacos" },
-    { "path": "../../packages/enterprise/governance" }
+    { "path": "../../packages/enterprise/governance" },
+    { "path": "../../packages/enterprise/context-redis" },
+    { "path": "../../packages/enterprise/sandbox-docker" },
+    { "path": "../../packages/enterprise/ops-memory" }
   ]
 }

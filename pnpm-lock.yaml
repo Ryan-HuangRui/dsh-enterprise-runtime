@@ -1158,6 +1158,12 @@ importers:
       '@deepseek-ai/dsh-skill':
         specifier: workspace:*
         version: link:../../packages/skill/skill
+      '@deepseek-ai/dsh-spill':
+        specifier: workspace:*
+        version: link:../../packages/spill/spill
+      '@deepseek-ai/dsh-spill-policy':
+        specifier: workspace:*
+        version: link:../../packages/spill/spill-policy
       '@deepseek-ai/dsh-system-prompt':
         specifier: workspace:*
         version: link:../../packages/core/system-prompt
@@ -1170,12 +1176,21 @@ importers:
       '@dsh-enterprise/catalog-nacos':
         specifier: workspace:*
         version: link:../../packages/enterprise/catalog-nacos
+      '@dsh-enterprise/context-redis':
+        specifier: workspace:*
+        version: link:../../packages/enterprise/context-redis
       '@dsh-enterprise/core':
         specifier: workspace:*
         version: link:../../packages/enterprise/core
       '@dsh-enterprise/governance':
         specifier: workspace:*
         version: link:../../packages/enterprise/governance
+      '@dsh-enterprise/ops-memory':
+        specifier: workspace:*
+        version: link:../../packages/enterprise/ops-memory
+      '@dsh-enterprise/sandbox-docker':
+        specifier: workspace:*
+        version: link:../../packages/enterprise/sandbox-docker
       '@dsh-enterprise/store-mysql':
         specifier: workspace:*
         version: link:../../packages/enterprise/store-mysql
@@ -11690,6 +11705,28 @@ importers:
         specifier: 4.0.9
         version: 4.0.9
 
+  packages/enterprise/context-redis:
+    dependencies:
+      '@dsh-enterprise/core':
+        specifier: workspace:*
+        version: link:../core
+      ioredis:
+        specifier: ^5.6.1
+        version: 5.11.1(supports-color@9.4.0)
+    devDependencies:
+      '@deepseek-ai/cordis':
+        specifier: workspace:~
+        version: link:../../../vendor/cordis
+      '@deepseek-ai/dsh-session':
+        specifier: workspace:*
+        version: link:../../core/session
+      '@deepseek-ai/dsh-spill':
+        specifier: workspace:*
+        version: link:../../spill/spill
+      '@deepseek-ai/dsh-tools':
+        specifier: workspace:*
+        version: link:../../core/tools
+
   packages/enterprise/core:
     dependencies:
       jose:
@@ -11730,6 +11767,47 @@ importers:
       '@deepseek-ai/dsh-session-store':
         specifier: workspace:*
         version: link:../../core/session-store
+      '@deepseek-ai/dsh-tools':
+        specifier: workspace:*
+        version: link:../../core/tools
+
+  packages/enterprise/ops-memory:
+    dependencies:
+      '@dsh-enterprise/core':
+        specifier: workspace:*
+        version: link:../core
+      '@dsh-enterprise/governance':
+        specifier: workspace:*
+        version: link:../governance
+      '@dsh-enterprise/store-mysql':
+        specifier: workspace:*
+        version: link:../store-mysql
+      ioredis:
+        specifier: ^5.6.1
+        version: 5.11.1(supports-color@9.4.0)
+      zod:
+        specifier: 4.6.6
+        version: 4.6.6
+    devDependencies:
+      '@deepseek-ai/cordis':
+        specifier: workspace:~
+        version: link:../../../vendor/cordis
+
+  packages/enterprise/sandbox-docker:
+    dependencies:
+      '@dsh-enterprise/catalog-nacos':
+        specifier: workspace:*
+        version: link:../catalog-nacos
+      '@dsh-enterprise/context-redis':
+        specifier: workspace:*
+        version: link:../context-redis
+      '@dsh-enterprise/core':
+        specifier: workspace:*
+        version: link:../core
+    devDependencies:
+      '@deepseek-ai/cordis':
+        specifier: workspace:~
+        version: link:../../../vendor/cordis
       '@deepseek-ai/dsh-tools':
         specifier: workspace:*
         version: link:../../core/tools

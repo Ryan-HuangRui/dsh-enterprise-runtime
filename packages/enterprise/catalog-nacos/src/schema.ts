@@ -87,7 +87,27 @@ export const enterpriseGovernanceConfigSchema = z.object({
   }),
 }).strict()
 
+/** Schema for network-isolated Docker sandbox settings. */
+export const enterpriseSandboxConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  image: nonEmpty.default('public.ecr.aws/docker/library/python:3.12-alpine3.20'),
+  memoryMb: z.number().int().min(32).max(2048).default(128),
+  cpus: z.number().min(0.1).max(4).default(0.5),
+  pidsLimit: z.number().int().min(16).max(512).default(64),
+  timeoutMs: z.number().int().min(1_000).max(120_000).default(15_000),
+  maxOutputBytes: z.number().int().min(1024).max(1_048_576).default(65_536),
+}).strict()
+
+/** Schema for Redis spill-store and context budget governance. */
+export const enterpriseContextConfigSchema = z.object({
+  maxInlineTokens: z.number().int().min(100).max(32_000).default(600),
+  spillTtlSeconds: z.number().int().min(60).max(86_400).default(7_200),
+  maxArtifactReadBytes: z.number().int().min(1024).max(262_144).default(32_768),
+}).strict()
+
 const DEFAULT_GOVERNANCE_CONFIG = enterpriseGovernanceConfigSchema.parse({})
+const DEFAULT_SANDBOX_CONFIG = enterpriseSandboxConfigSchema.parse({})
+const DEFAULT_CONTEXT_CONFIG = enterpriseContextConfigSchema.parse({})
 
 /** Schema for the hot-reloadable multi-model and multi-MCP Catalog section. */
 export const enterpriseCatalogSchema = z.object({
@@ -145,6 +165,8 @@ export const enterpriseDeploymentSchema = z.object({
       keyPrefix: nonEmpty.default('ent:'),
       connectTimeoutMs: z.number().int().positive().default(5_000),
     }).strict().optional(),
+    sandbox: enterpriseSandboxConfigSchema.default(DEFAULT_SANDBOX_CONFIG),
+    context: enterpriseContextConfigSchema.default(DEFAULT_CONTEXT_CONFIG),
     governance: enterpriseGovernanceConfigSchema.default(DEFAULT_GOVERNANCE_CONFIG),
     execution: z.object({
       maxActiveTurns: z.number().int().positive().default(16),
@@ -173,6 +195,12 @@ export type EnterpriseToolPolicyRule = z.infer<typeof toolPolicyRuleSchema>
 
 /** Parsed validated Governance configuration. */
 export type EnterpriseGovernanceConfig = z.infer<typeof enterpriseGovernanceConfigSchema>
+
+/** Parsed validated Docker Sandbox configuration. */
+export type EnterpriseSandboxConfig = z.infer<typeof enterpriseSandboxConfigSchema>
+
+/** Parsed validated Context Spill configuration. */
+export type EnterpriseContextConfig = z.infer<typeof enterpriseContextConfigSchema>
 
 /** Parsed validated Catalog document. */
 export type EnterpriseCatalogDocument = z.infer<typeof enterpriseCatalogSchema>
@@ -220,6 +248,8 @@ export function staticBootFingerprint(deployment: EnterpriseDeployment): string 
     auth: deployment.runtime.auth,
     mysql: deployment.runtime.mysql,
     redis: deployment.runtime.redis ?? null,
+    sandbox: deployment.runtime.sandbox,
+    context: deployment.runtime.context,
     execution: deployment.runtime.execution,
     mcp: deployment.runtime.mcp,
   })).digest('hex')

@@ -110,6 +110,8 @@ export interface EnterpriseSessionRecord {
   readonly correlationContext: Readonly<Record<string, unknown>> | null
   readonly frozenSnapshot: FrozenSessionSnapshot
   readonly snapshotHash: string
+  readonly takenOverBy: string | null
+  readonly takenOverAt: string | null
   readonly createdAt: string
   readonly updatedAt: string
 }
@@ -190,6 +192,51 @@ export interface PublicMcpServer {
   readonly transport: 'streamable-http'
 }
 
+/** Operations memory entry category enforced by the anti-poisoning Write Gate. */
+export type OpsMemoryType = 'KNOWN_NOISE' | 'RUNBOOK_HINT' | 'INCIDENT_PATTERN'
+
+/** Lifecycle states for an ops memory record. */
+export type OpsMemoryStatus = 'ACTIVE' | 'EXPIRED' | 'BROKEN_GLASS' | 'REVOKED'
+
+/** Durable structured operations memory record stored in `ent_ops_memory`. */
+export interface EnterpriseOpsMemoryRecord {
+  readonly memoryId: string
+  readonly tenantId: string
+  readonly workspaceId: string
+  readonly memoryType: OpsMemoryType
+  readonly fingerprint: string
+  readonly serviceName: string
+  readonly errorCode: string
+  readonly appVersion: string
+  readonly summary: string
+  readonly evidenceSessionId: string
+  readonly evidenceEventSeq: number
+  readonly confidence: number
+  readonly burstThreshold: number
+  readonly burstWindowSeconds: number
+  readonly status: OpsMemoryStatus
+  readonly breakGlassReason: string | null
+  readonly expiresAt: string
+  readonly createdBy: string
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+/** Sanitized public sandbox summary advertised by `/v1/capabilities`. */
+export interface PublicSandboxSummary {
+  readonly enabled: boolean
+  readonly provider: 'docker'
+  readonly networkMode: 'none'
+  readonly readOnlyRootfs: boolean
+  readonly timeoutMs: number
+}
+
+/** Sanitized public context-spill summary advertised by `/v1/capabilities`. */
+export interface PublicContextSummary {
+  readonly spillStoreEnabled: boolean
+  readonly maxInlineTokens: number
+}
+
 /** Sanitized public governance summary advertised by `/v1/capabilities`. */
 export interface PublicGovernanceSummary {
   readonly defaultRisk: ToolRiskLevel
@@ -208,6 +255,8 @@ export interface CapabilitiesDto {
   readonly modelRoutes: readonly PublicModelRoute[]
   readonly mcpServers: readonly PublicMcpServer[]
   readonly governance?: PublicGovernanceSummary
+  readonly sandbox?: PublicSandboxSummary
+  readonly context?: PublicContextSummary
 }
 
 /** Stable SSE / event-page projection item. */

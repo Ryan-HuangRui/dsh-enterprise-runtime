@@ -9,11 +9,14 @@ import {
   type ApprovalStatus,
   type EnterpriseApprovalRecord,
   type EnterpriseErrorDetail,
+  type EnterpriseOpsMemoryRecord,
   type EnterpriseSessionRecord,
   type EnterpriseSessionStatus,
   type EnterpriseTurnRecord,
   type EnterpriseTurnStatus,
   type FrozenSessionSnapshot,
+  type OpsMemoryStatus,
+  type OpsMemoryType,
   type PrincipalType,
   type RuntimeEventDto,
   type TurnResult,
@@ -70,6 +73,25 @@ export interface ResolveApprovalInput {
   readonly decisionReason: string
 }
 
+/** Input for upserting one Write-Gate-verified operations memory record. */
+export interface UpsertOpsMemoryInput {
+  readonly tenantId: string
+  readonly workspaceId: string
+  readonly memoryType: OpsMemoryType
+  readonly fingerprint: string
+  readonly serviceName: string
+  readonly errorCode: string
+  readonly appVersion: string
+  readonly summary: string
+  readonly evidenceSessionId: string
+  readonly evidenceEventSeq: number
+  readonly confidence: number
+  readonly burstThreshold: number
+  readonly burstWindowSeconds: number
+  readonly expiresAt: Date
+  readonly createdBy: string
+}
+
 /** Result of idempotent turn admission. */
 export interface AdmitTurnOutcome {
   readonly turn: EnterpriseTurnRecord
@@ -90,6 +112,8 @@ interface EnterpriseSessionRow extends RowDataPacket {
   correlation_context: unknown
   frozen_snapshot: unknown
   snapshot_hash: string
+  taken_over_by: string | null
+  taken_over_at: Date | string | null
   created_at: Date | string
   updated_at: Date | string
 }
@@ -136,6 +160,29 @@ interface EnterpriseApprovalRow extends RowDataPacket {
   expires_at: Date | string
   decided_at: Date | string | null
   executed_at: Date | string | null
+  created_at: Date | string
+  updated_at: Date | string
+}
+
+interface EnterpriseOpsMemoryRow extends RowDataPacket {
+  memory_id: string
+  tenant_id: string
+  workspace_id: string
+  memory_type: OpsMemoryType
+  fingerprint: string
+  service_name: string
+  error_code: string
+  app_version: string
+  summary: string
+  evidence_session_id: string
+  evidence_event_seq: number | string
+  confidence: number | string
+  burst_threshold: number | string
+  burst_window_seconds: number | string
+  status: OpsMemoryStatus
+  break_glass_reason: string | null
+  expires_at: Date | string
+  created_by: string
   created_at: Date | string
   updated_at: Date | string
 }
@@ -230,7 +277,8 @@ export class MysqlEnterpriseStore extends Service {
     const rows = await this.db.query<EnterpriseSessionRow[]>(
       `SELECT session_id, tenant_id, workspace_id, owner_subject, principal_type,
               profile_id, profile_version, status, active_turn_id, next_sequence,
-              correlation_context, frozen_snapshot, snapshot_hash, created_at, updated_at
+              correlation_context, frozen_snapshot, snapshot_hash, taken_over_by, taken_over_at,
+              created_at, updated_at
        FROM ent_session WHERE session_id = ?`,
       [sessionId],
     )
@@ -238,12 +286,27 @@ export class MysqlEnterpriseStore extends Service {
     return row === undefined ? undefined : mapSessionRow(row)
   }
 
+  /** Record a human SRE attaching to / taking over a session. */
+  async attachSession(sessionId: string, takenOverBy: string): Promise<EnterpriseSessionRecord> {
+    const now = new Date()
+    await this.db.execute(
+      `UPDATE ent_session
+       SET taken_over_by = ?, taken_over_at = ?, updated_at = ?
+       WHERE session_id = ?`,
+      [takenOverBy, now, now, sessionId],
+    )
+    const updated = await this.getSession(sessionId)
+    if (updated === undefined) throw new EnterpriseError('SESSION_NOT_FOUND', 'Session not found', false)
+    return updated
+  }
+
   /** List sessions owned by one tenant and workspace ordered newest-first. */
   async listSessions(tenantId: string, workspaceId: string, limit = 50): Promise<readonly EnterpriseSessionRecord[]> {
     const rows = await this.db.query<EnterpriseSessionRow[]>(
       `SELECT session_id, tenant_id, workspace_id, owner_subject, principal_type,
               profile_id, profile_version, status, active_turn_id, next_sequence,
-              correlation_context, frozen_snapshot, snapshot_hash, created_at, updated_at
+              correlation_context, frozen_snapshot, snapshot_hash, taken_over_by, taken_over_at,
+              created_at, updated_at
        FROM ent_session
        WHERE tenant_id = ? AND workspace_id = ?
        ORDER BY created_at DESC
@@ -267,7 +330,8 @@ export class MysqlEnterpriseStore extends Service {
       const [sessions] = await conn.query<EnterpriseSessionRow[]>(
         `SELECT session_id, tenant_id, workspace_id, owner_subject, principal_type,
                 profile_id, profile_version, status, active_turn_id, next_sequence,
-                correlation_context, frozen_snapshot, snapshot_hash, created_at, updated_at
+                correlation_context, frozen_snapshot, snapshot_hash, taken_over_by, taken_over_at,
+                created_at, updated_at
          FROM ent_session WHERE session_id = ? FOR UPDATE`,
         [input.sessionId],
       )
@@ -558,6 +622,128 @@ export class MysqlEnterpriseStore extends Service {
     return updated
   }
 
+  /** Upsert one evidence-verified ops memory record by `(tenantId, workspaceId, fingerprint)`. */
+  async upsertOpsMemory(input: UpsertOpsMemoryInput): Promise<EnterpriseOpsMemoryRecord> {
+    const now = new Date()
+    const memoryId = `mem_${randomUUID()}`
+    await this.db.execute(
+      `INSERT INTO ent_ops_memory (
+        memory_id, tenant_id, workspace_id, memory_type, fingerprint,
+        service_name, error_code, app_version, summary,
+        evidence_session_id, evidence_event_seq, confidence,
+        burst_threshold, burst_window_seconds, status, break_glass_reason,
+        expires_at, created_by, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', NULL, ?, ?, ?, ?)
+      ON DUPLICATE KEY UPDATE
+        app_version = VALUES(app_version),
+        summary = VALUES(summary),
+        evidence_session_id = VALUES(evidence_session_id),
+        evidence_event_seq = VALUES(evidence_event_seq),
+        confidence = VALUES(confidence),
+        burst_threshold = VALUES(burst_threshold),
+        burst_window_seconds = VALUES(burst_window_seconds),
+        status = 'ACTIVE',
+        break_glass_reason = NULL,
+        expires_at = VALUES(expires_at),
+        updated_at = VALUES(updated_at)`,
+      [
+        memoryId,
+        input.tenantId,
+        input.workspaceId,
+        input.memoryType,
+        input.fingerprint,
+        input.serviceName,
+        input.errorCode,
+        input.appVersion,
+        input.summary,
+        input.evidenceSessionId,
+        input.evidenceEventSeq,
+        input.confidence,
+        input.burstThreshold,
+        input.burstWindowSeconds,
+        input.expiresAt,
+        input.createdBy,
+        now,
+        now,
+      ],
+    )
+    const rows = await this.db.query<EnterpriseOpsMemoryRow[]>(
+      'SELECT * FROM ent_ops_memory WHERE tenant_id = ? AND workspace_id = ? AND fingerprint = ?',
+      [input.tenantId, input.workspaceId, input.fingerprint],
+    )
+    const row = rows[0]
+    if (row === undefined) throw new Error('Upserted ops memory disappeared immediately after write')
+    return mapOpsMemoryRow(row)
+  }
+
+  /** Find an active `KNOWN_NOISE` entry matching tenant, workspace, service, and error code. */
+  async findActiveNoiseMemory(
+    tenantId: string,
+    workspaceId: string,
+    serviceName: string,
+    errorCode: string,
+  ): Promise<EnterpriseOpsMemoryRecord | undefined> {
+    const rows = await this.db.query<EnterpriseOpsMemoryRow[]>(
+      `SELECT * FROM ent_ops_memory
+       WHERE tenant_id = ? AND workspace_id = ? AND memory_type = 'KNOWN_NOISE'
+         AND service_name = ? AND error_code = ? AND status = 'ACTIVE'
+       ORDER BY updated_at DESC
+       LIMIT 1`,
+      [tenantId, workspaceId, serviceName, errorCode],
+    )
+    const row = rows[0]
+    return row === undefined ? undefined : mapOpsMemoryRow(row)
+  }
+
+  /** Transition an ops memory entry to `EXPIRED`, `BROKEN_GLASS`, or `REVOKED` with an explicit reason. */
+  async updateOpsMemoryStatus(
+    memoryId: string,
+    status: Exclude<OpsMemoryStatus, 'ACTIVE'>,
+    breakGlassReason: string,
+  ): Promise<void> {
+    await this.db.execute(
+      `UPDATE ent_ops_memory
+       SET status = ?, break_glass_reason = ?, updated_at = ?
+       WHERE memory_id = ?`,
+      [status, breakGlassReason, new Date(), memoryId],
+    )
+  }
+
+  /** List ops memory records owned by one tenant and workspace. */
+  async listOpsMemory(
+    tenantId: string,
+    workspaceId: string,
+    status?: OpsMemoryStatus,
+    limit = 50,
+  ): Promise<readonly EnterpriseOpsMemoryRecord[]> {
+    const capped = Math.max(1, Math.min(200, limit))
+    const rows = status === undefined
+      ? await this.db.query<EnterpriseOpsMemoryRow[]>(
+        `SELECT * FROM ent_ops_memory
+         WHERE tenant_id = ? AND workspace_id = ?
+         ORDER BY updated_at DESC
+         LIMIT ?`,
+        [tenantId, workspaceId, capped],
+      )
+      : await this.db.query<EnterpriseOpsMemoryRow[]>(
+        `SELECT * FROM ent_ops_memory
+         WHERE tenant_id = ? AND workspace_id = ? AND status = ?
+         ORDER BY updated_at DESC
+         LIMIT ?`,
+        [tenantId, workspaceId, status, capped],
+      )
+    return rows.map(mapOpsMemoryRow)
+  }
+
+  /** Check whether `(sessionId, sequence)` exists in `ent_session_event` for evidence grounding. */
+  async hasSessionEvent(sessionId: string, sequence: number): Promise<boolean> {
+    const rows = await this.db.query<RowDataPacket[]>(
+      'SELECT 1 AS ok FROM ent_session_event WHERE session_id = ? AND sequence = ? LIMIT 1',
+      [sessionId, sequence],
+    )
+    return rows.length > 0
+  }
+
   /** Read paginated persisted events strictly after `afterSequence` (pass `-1` to start from sequence `0`). */
   async readEvents(sessionId: string, afterSequence: number, limit = 200): Promise<readonly RuntimeEventDto[]> {
     const rows = await this.db.query<EnterpriseEventRow[]>(
@@ -600,6 +786,8 @@ function mapSessionRow(row: EnterpriseSessionRow): EnterpriseSessionRecord {
     correlationContext: parseJsonOrNull(row.correlation_context) as Record<string, unknown> | null,
     frozenSnapshot: parseJson(row.frozen_snapshot) as FrozenSessionSnapshot,
     snapshotHash: row.snapshot_hash,
+    takenOverBy: row.taken_over_by ?? null,
+    takenOverAt: row.taken_over_at === null || row.taken_over_at === undefined ? null : toIso(row.taken_over_at),
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
   }
@@ -650,6 +838,31 @@ function mapApprovalRow(row: EnterpriseApprovalRow): EnterpriseApprovalRecord {
     expiresAt: toIso(row.expires_at),
     decidedAt: row.decided_at === null ? null : toIso(row.decided_at),
     executedAt: row.executed_at === null ? null : toIso(row.executed_at),
+    createdAt: toIso(row.created_at),
+    updatedAt: toIso(row.updated_at),
+  }
+}
+
+function mapOpsMemoryRow(row: EnterpriseOpsMemoryRow): EnterpriseOpsMemoryRecord {
+  return {
+    memoryId: row.memory_id,
+    tenantId: row.tenant_id,
+    workspaceId: row.workspace_id,
+    memoryType: row.memory_type,
+    fingerprint: row.fingerprint,
+    serviceName: row.service_name,
+    errorCode: row.error_code,
+    appVersion: row.app_version,
+    summary: row.summary,
+    evidenceSessionId: row.evidence_session_id,
+    evidenceEventSeq: Number(row.evidence_event_seq),
+    confidence: Number(row.confidence),
+    burstThreshold: Number(row.burst_threshold),
+    burstWindowSeconds: Number(row.burst_window_seconds),
+    status: row.status,
+    breakGlassReason: row.break_glass_reason,
+    expiresAt: toIso(row.expires_at),
+    createdBy: row.created_by,
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
   }

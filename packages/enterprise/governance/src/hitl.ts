@@ -18,7 +18,7 @@ import {
   recordPolicyDenied,
 } from './plugin-records.ts'
 import { canonicalArgsHash, evaluateToolGuardrails, type ResolvedToolPolicy } from './policy.ts'
-import { redactContentBlocks, redactJsonPayload } from './redactor.ts'
+import { redactContentBlocks } from './redactor.ts'
 
 /** One-shot exact-payload permit allowing the runtime to execute a human-approved tool call once. */
 export interface ApprovedExecutionPermit {
@@ -230,17 +230,10 @@ export class EnterpriseGovernanceService extends Service {
       return await next()
     }))
 
-    // 3. tools/post-execute: deep PII & credential redaction for both success and error results.
+    // 3. tools/post-execute: deep PII & credential redaction on rendered content blocks
+    // (returning `content` instead of `value` ensures DSH `spill-policy` runs right after redaction!).
     disposers.push(agentCtx.on('tools/post-execute', async (exec, result, next): Promise<PostToolDecision> => {
       if (!this.state.config.redaction.enabled) {
-        return await next()
-      }
-      if (!result.isError) {
-        const report = redactJsonPayload(result.value)
-        if (report.count > 0) {
-          this.auditOutputRedacted(binding, exec, report.rulesMatched, report.count)
-          return { kind: 'accept', value: report.redacted }
-        }
         return await next()
       }
       const report = redactContentBlocks(result.content)

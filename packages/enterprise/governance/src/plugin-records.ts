@@ -50,12 +50,29 @@ export interface ApprovalResolvedRecord {
   readonly executed: boolean
 }
 
+/** Payload recorded when a human SRE attaches to and takes over an automated service session. */
+export interface SessionAttachedRecord {
+  readonly previousOwner: string
+  readonly newOwner: string
+  readonly reason: string
+}
+
+/** Payload recorded when a patrol triggers break-glass escalation past a stale/bursting memory entry. */
+export interface PatrolBreakGlassRecord {
+  readonly memoryId: string
+  readonly serviceName: string
+  readonly errorCode: string
+  readonly reason: string
+}
+
 declare module '@deepseek-ai/dsh-session' {
   interface PluginRecordMap {
     'plugin:enterprise/policy_denied': PolicyDeniedRecord
     'plugin:enterprise/output_redacted': OutputRedactedRecord
     'plugin:enterprise/approval_requested': ApprovalRequestedRecord
     'plugin:enterprise/approval_resolved': ApprovalResolvedRecord
+    'plugin:enterprise/session_attached': SessionAttachedRecord
+    'plugin:enterprise/patrol_break_glass': PatrolBreakGlassRecord
   }
 }
 
@@ -83,4 +100,14 @@ export function recordApprovalRequested(session: Session, data: ApprovalRequeste
 /** Append an ignorable durable `plugin:enterprise/approval_resolved` record to the session log. */
 export function recordApprovalResolved(session: Session, data: ApprovalResolvedRecord): SessionSeq {
   return appendPluginRecord(session, 'plugin:enterprise/approval_resolved', data)
+}
+
+/** Append an ignorable durable `plugin:enterprise/session_attached` record to the session log. */
+export function recordSessionAttached(session: Session, data: SessionAttachedRecord): SessionSeq {
+  return appendPluginRecord(session, 'plugin:enterprise/session_attached', data)
+}
+
+/** Append an ignorable durable `plugin:enterprise/patrol_break_glass` record to the session log. */
+export function recordPatrolBreakGlass(session: Session, data: PatrolBreakGlassRecord): SessionSeq {
+  return appendPluginRecord(session, 'plugin:enterprise/patrol_break_glass', data)
 }

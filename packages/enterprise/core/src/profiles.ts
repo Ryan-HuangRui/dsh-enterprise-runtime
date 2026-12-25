@@ -86,15 +86,16 @@ export const EVAL_RESULT_PARAMETERS: Readonly<Record<string, unknown>> = Object.
   additionalProperties: false,
 })
 
-/** Default Slice 1 Profiles covering interactive RCA and offline Evaluation. */
+/** Default enterprise Profiles covering interactive RCA, offline Evaluation, and automated Patrol. */
 export const BUILTIN_PROFILES: readonly ProfileSpec[] = Object.freeze([
   Object.freeze({
     id: 'ops_rca',
     version: '1.0.0',
-    description: 'Interactive root-cause analysis assistant with multi-MCP observability tools.',
+    description: 'Interactive root-cause analysis assistant with multi-MCP observability tools and isolated Python sandbox.',
     systemPrompt: [
       'You are an enterprise operations root-cause analysis (RCA) assistant.',
       'Use the bound observability tools to gather concrete evidence before concluding.',
+      'When large payloads spill to artifacts, use read_artifact or run_sandbox_python for deterministic aggregation.',
       'Cite tool findings accurately and never fabricate metrics, log lines, or actions.',
     ].join(' '),
     allowedPrincipalTypes: Object.freeze(['human', 'service'] as const),
@@ -102,7 +103,7 @@ export const BUILTIN_PROFILES: readonly ProfileSpec[] = Object.freeze([
     output: Object.freeze({ mode: 'free_text' as const }),
     limits: Object.freeze({ maxStepsPerTurn: 16 }),
     memory: Object.freeze({ readEnabled: true, writeEnabled: false }),
-    sandbox: Object.freeze({ enabled: false }),
+    sandbox: Object.freeze({ enabled: true }),
   }),
   Object.freeze({
     id: 'eval_runner',
@@ -125,6 +126,23 @@ export const BUILTIN_PROFILES: readonly ProfileSpec[] = Object.freeze([
     limits: Object.freeze({ maxStepsPerTurn: 12 }),
     memory: Object.freeze({ readEnabled: false, writeEnabled: false }),
     sandbox: Object.freeze({ enabled: false }),
+  }),
+  Object.freeze({
+    id: 'ops_patrol',
+    version: '1.0.0',
+    description: 'Automated probe-triggered store patrol and reconciliation agent with network-isolated Docker sandbox and Ops Memory.',
+    systemPrompt: [
+      'You are an automated retail operations patrol and reconciliation agent.',
+      'Deterministic probes have already detected an anomaly or triggered break-glass escalation.',
+      'Fetch governed data via MCP tools, offload large batches to artifacts, and run deterministic Python scripts in the network-isolated sandbox to compute exact discrepancies.',
+      'Produce a concise, evidence-backed incident summary ready for human SRE takeover.',
+    ].join(' '),
+    allowedPrincipalTypes: Object.freeze(['service'] as const),
+    mcp: Object.freeze({ mode: 'optional' as const, maxServers: 8 }),
+    output: Object.freeze({ mode: 'free_text' as const }),
+    limits: Object.freeze({ maxStepsPerTurn: 16 }),
+    memory: Object.freeze({ readEnabled: true, writeEnabled: true }),
+    sandbox: Object.freeze({ enabled: true }),
   }),
 ])
 

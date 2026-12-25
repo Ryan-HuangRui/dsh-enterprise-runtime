@@ -27,6 +27,9 @@ docker exec -i "${CONTAINER}" mysql -u root -p"${MYSQL_ROOT_PASSWORD}" "${MYSQL_
   < "${REPO_ROOT}/packages/enterprise/store-mysql/resources/migrations/002_slice2_governance.sql"
 
 docker exec -i "${CONTAINER}" mysql -u root -p"${MYSQL_ROOT_PASSWORD}" "${MYSQL_DB}" \
+  < "${REPO_ROOT}/packages/enterprise/store-mysql/resources/migrations/003_slice3_ops_memory.sql"
+
+docker exec -i "${CONTAINER}" mysql -u root -p"${MYSQL_ROOT_PASSWORD}" "${MYSQL_DB}" \
   < "${REPO_ROOT}/demos/retail-ops-lab/middleware/mysql-init/02-dml-grants.sql"
 
 echo "[2/3] Verifying DML-only grants and tables..."
