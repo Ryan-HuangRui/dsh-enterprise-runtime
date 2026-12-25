@@ -39,25 +39,27 @@ chmod 600 .local/enterprise/.env.local
 ./demos/retail-ops-lab/scripts/publish-nacos.sh
 ```
 
-## 3. Start Services & Run Full Slice 1 Verification
+## 3. Start Services & Run Full Slice 1 & Slice 2 Verification
 
 In separate terminals (or backgrounded):
 
 ```sh
-# 1) Start dual Streamable HTTP MCP servers (logs :19001 with Bearer auth + metrics :19002)
+# 1) Start triple Streamable HTTP MCP servers (logs :19001 Bearer auth, metrics :19002, pos_ops :19003)
 node --import tsx/esm demos/retail-ops-lab/mock-mcps/start-dual-mcp.ts
 
 # 2) Optional: start deterministic offline mock LLM (:18088) when not using a real API key
 node --import tsx/esm demos/retail-ops-lab/scripts/start-mock-llm.ts
 
-# 3) Start apps/enterprise-runtime (reads Nacos 3 ent-local, binds 127.0.0.1:${ENT_LOCAL_HTTP_PORT:-8080})
+# 3) Slice 1 E2E (start runtime in one terminal, verify in another):
 ./demos/retail-ops-lab/scripts/start-runtime.sh
-
-# 4) Run automated Slice 1 E2E verification (including 5s Nacos hot-reload polling)
 node --import tsx/esm demos/retail-ops-lab/scripts/verify-slice1.ts --verify-poll
+
+# 4) Slice 2 E2E (self-manages Runtime #1 -> SIGTERM restart -> Runtime #2 HITL approval recovery):
+ENT_LOCAL_QUOTA_RPM=10 ./demos/retail-ops-lab/scripts/publish-nacos.sh
+node --import tsx/esm demos/retail-ops-lab/scripts/verify-slice2.ts
 ```
 
-If port `8080` is already occupied on your machine, pass `ENT_LOCAL_HTTP_PORT=8090` and `ENT_LOCAL_RUNTIME_URL=http://127.0.0.1:8090` to `publish-nacos.sh` and `verify-slice1.ts`.
+If port `8080` is already occupied on your machine, pass `ENT_LOCAL_HTTP_PORT=8090` and `ENT_LOCAL_RUNTIME_URL=http://127.0.0.1:8090` to `publish-nacos.sh`, `verify-slice1.ts`, and `verify-slice2.ts`.
 
 ## 4. Issue Local JWTs for Manual Testing
 

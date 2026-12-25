@@ -41,7 +41,7 @@ export interface PendingApprovalTrigger {
 /** Per-agent governance context bound when mounting or resuming a session's AgentHandle. */
 export interface AgentGovernanceBinding {
   readonly sessionId: string
-  readonly tenant: TenantContext
+  readonly getTenant: () => TenantContext
   readonly profile: ProfileSpec
   readonly getTurnId: () => string | null
   readonly getSession: () => Session
@@ -151,7 +151,7 @@ export class EnterpriseGovernanceService extends Service {
       const evalResult = evaluateToolGuardrails({
         toolName: exec.name,
         args: toRecord(exec.arguments),
-        tenant: binding.tenant,
+        tenant: binding.getTenant(),
         profile: binding.profile,
         config: this.state.config,
       })
@@ -167,11 +167,12 @@ export class EnterpriseGovernanceService extends Service {
     // 2. tools/pre-execute: fail-fast guardrail audit + one-shot approved execution + HITL suspend.
     disposers.push(agentCtx.on('tools/pre-execute', async (exec, next): Promise<PreToolDecision> => {
       const config = this.state.config
+      const tenant = binding.getTenant()
       const args = toRecord(exec.arguments)
       const evalResult = evaluateToolGuardrails({
         toolName: exec.name,
         args,
-        tenant: binding.tenant,
+        tenant,
         profile: binding.profile,
         config,
       })
@@ -213,7 +214,7 @@ export class EnterpriseGovernanceService extends Service {
             toolName: exec.name,
             riskLevel,
             argsHash,
-            requestedBy: binding.tenant.subject,
+            requestedBy: tenant.subject,
             reason: evalResult.policy.reason,
             expiresAt: approval.expiresAt,
           })
@@ -270,8 +271,8 @@ export class EnterpriseGovernanceService extends Service {
         riskLevel: policy.risk,
         rule,
         reason,
-        subject: binding.tenant.subject,
-        tenantId: binding.tenant.tenantId,
+        subject: binding.getTenant().subject,
+        tenantId: binding.getTenant().tenantId,
       })
     } catch {
       // Audit recording failure cannot relax a policy denial.

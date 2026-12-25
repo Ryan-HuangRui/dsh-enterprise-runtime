@@ -46,7 +46,13 @@ MODEL_API_KEY="${ENT_LOCAL_MODEL_API_KEY:-ent-local-mock-model-key}"
 
 LOGS_MCP_PORT="${ENT_LAB_LOGS_MCP_PORT:-19001}"
 METRICS_MCP_PORT="${ENT_LAB_METRICS_MCP_PORT:-19002}"
+POS_OPS_MCP_PORT="${ENT_LAB_POS_OPS_MCP_PORT:-19003}"
 LOGS_MCP_TOKEN="${ENT_LAB_LOGS_MCP_TOKEN:-ent-local-mcp-logs-token}"
+
+REDIS_URL="${ENT_LOCAL_REDIS_URL:-redis://127.0.0.1:6379/0}"
+REDIS_PREFIX="${ENT_LOCAL_REDIS_PREFIX:-ent:}"
+QUOTA_RPM="${ENT_LOCAL_QUOTA_RPM:-60}"
+QUOTA_CONC="${ENT_LOCAL_QUOTA_CONC:-8}"
 
 DEPLOYMENT_FILE="${LOCAL_DIR}/${NACOS_DATA_ID}"
 
@@ -69,6 +75,44 @@ runtime:
     uri: ${MYSQL_URI}
     connectionLimit: 10
     migrateOnStart: false
+  redis:
+    url: "${REDIS_URL}"
+    keyPrefix: "${REDIS_PREFIX}"
+    connectTimeoutMs: 5000
+  governance:
+    defaultRisk: READ
+    rules:
+      - match: "mcp__pos_ops__*"
+        risk: WRITE
+        requireApproval: true
+        reason: "Store POS mutation requires human approval"
+      - match: "mcp__pos_ops__send_ops_alert"
+        risk: NOTIFY
+        requireApproval: true
+        reason: "Operations alert broadcast requires human approval"
+    guardrails:
+      enforceStoreScope: true
+      storeIdArgKeys:
+        - storeId
+        - store_id
+      maxWindowMinutes: 120
+      maxResultLimit: 200
+      allowedIndexPrefixes:
+        - retail-pos-
+    redaction:
+      enabled: true
+    hitl:
+      enabled: true
+      approverRoles:
+        - ops:approve
+        - ops:admin
+      preventSelfApproval: true
+      defaultTtlSeconds: 3600
+    quota:
+      enabled: true
+      requestsPerMinutePerTenant: ${QUOTA_RPM}
+      maxConcurrentTurnsPerTenant: ${QUOTA_CONC}
+      concurrencyLeaseSeconds: 300
   execution:
     maxActiveTurns: 16
     eventWatchPageSize: 100
@@ -104,6 +148,14 @@ runtime:
         configVersion: v1
         transport: streamable-http
         url: http://127.0.0.1:${METRICS_MCP_PORT}/mcp
+        connectTimeoutMs: 5000
+        toolCallTimeoutMs: 15000
+        auth:
+          headers: {}
+      pos_ops:
+        configVersion: v1
+        transport: streamable-http
+        url: http://127.0.0.1:${POS_OPS_MCP_PORT}/mcp
         connectTimeoutMs: 5000
         toolCallTimeoutMs: 15000
         auth:
@@ -148,4 +200,4 @@ if ! echo "${VERIFY_JSON}" | grep -q '"code":0'; then
   exit 1
 fi
 
-echo "Published ${NACOS_DATA_ID} (namespace=${NACOS_NAMESPACE}, model=${MODEL_ROUTE_REF}@${MODEL_CONFIG_VERSION}, mcps=logs+metrics) to ${NACOS_SERVER_ADDR}"
+echo "Published ${NACOS_DATA_ID} (namespace=${NACOS_NAMESPACE}, model=${MODEL_ROUTE_REF}@${MODEL_CONFIG_VERSION}, mcps=logs+metrics+pos_ops) to ${NACOS_SERVER_ADDR}"

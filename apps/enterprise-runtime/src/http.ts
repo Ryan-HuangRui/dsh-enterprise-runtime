@@ -8,6 +8,7 @@ import { z } from 'zod'
 import {
   EnterpriseError,
   mapErrorToHttp,
+  type ApprovalStatus,
   type CapabilitiesDto,
   type RuntimeEventDto,
 } from '@dsh-enterprise/core'
@@ -42,6 +43,14 @@ const chatBodySchema = z.object({
   metadata: z.record(z.string(), z.unknown()).optional(),
   waitTimeoutMs: z.number().int().min(0).max(60_000).default(30_000),
 }).strict()
+
+const approvalDecisionBodySchema = z.object({
+  decision: z.enum(['approve', 'reject']),
+  reason: z.string().trim().max(500).optional(),
+  waitTimeoutMs: z.number().int().min(0).max(60_000).default(30_000),
+}).strict()
+
+const APPROVAL_STATUSES = new Set<ApprovalStatus>(['PENDING', 'APPROVED', 'EXECUTED', 'REJECTED', 'EXPIRED'])
 
 /** Pure Fetch-compatible HTTP & SSE gateway for the Enterprise Runtime API. */
 export class EnterpriseHttpGateway {
@@ -140,13 +149,55 @@ export class EnterpriseHttpGateway {
         return jsonResponse(turn, 200)
       }
 
+      if (request.method === 'GET' && url.pathname === '/v1/approvals') {
+        const limit = parseOptionalInt(url.searchParams.get('limit'), 50, 1, 200)
+        const rawStatus = url.searchParams.get('status')
+        let status: ApprovalStatus | undefined
+        if (rawStatus !== null && rawStatus.trim().length > 0) {
+          if (!APPROVAL_STATUSES.has(rawStatus as ApprovalStatus)) {
+            throw new EnterpriseError('INVALID_REQUEST', 'Invalid approval status filter', false)
+          }
+          status = rawStatus as ApprovalStatus
+        }
+        const approvals = await this.ctx.enterpriseCoordinator.listApprovals(tenant, status, limit)
+        return jsonResponse({ approvals }, 200)
+      }
+
+      const approvalDecisionMatch = /^\/v1\/approvals\/([^/]+)\/decision$/u.exec(url.pathname)
+      if (request.method === 'POST' && approvalDecisionMatch?.[1] !== undefined) {
+        const body = await parseJsonBody(request, approvalDecisionBodySchema, this.config.maxRequestBodyBytes)
+        const outcome = await this.ctx.enterpriseCoordinator.decideApproval(
+          tenant,
+          decodeURIComponent(approvalDecisionMatch[1]),
+          {
+            decision: body.decision,
+            waitTimeoutMs: body.waitTimeoutMs,
+            ...(body.reason === undefined ? {} : { reason: body.reason }),
+          },
+        )
+        return jsonResponse(outcome, outcome.status === 'RUNNING' || outcome.status === 'WAITING_APPROVAL' ? 202 : 200)
+      }
+
+      const approvalMatch = /^\/v1\/approvals\/([^/]+)$/u.exec(url.pathname)
+      if (request.method === 'GET' && approvalMatch?.[1] !== undefined) {
+        const approval = await this.ctx.enterpriseCoordinator.getApproval(tenant, decodeURIComponent(approvalMatch[1]))
+        return jsonResponse(approval, 200)
+      }
+
       throw new EnterpriseError('INVALID_REQUEST', 'Unknown Enterprise Runtime API operation', false)
     } catch (error) {
       if (!(error instanceof EnterpriseError)) {
         this.ctx.logger.error(error instanceof Error ? error : new Error(String(error)))
       }
       const mapped = mapErrorToHttp(requestId, error)
-      return jsonResponse(mapped.body, mapped.status)
+      const extraHeaders: Record<string, string> = {}
+      if (error instanceof EnterpriseError && error.code === 'TENANT_QUOTA_EXCEEDED') {
+        const retryAfter = error.details?.retryAfterSeconds
+        if (typeof retryAfter === 'number' && Number.isFinite(retryAfter)) {
+          extraHeaders['retry-after'] = String(Math.max(1, Math.ceil(retryAfter)))
+        }
+      }
+      return jsonResponse(mapped.body, mapped.status, extraHeaders)
     }
   }
 
@@ -157,14 +208,18 @@ export class EnterpriseHttpGateway {
     const mysqlReady = await this.ctx.enterpriseMysql.readiness()
     const catalogReady = this.ctx.enterpriseCatalog.generations.readiness()
     const profilesReady = this.ctx.enterpriseProfiles.listPublic().length > 0
-    const allUp = mysqlReady.ready && catalogReady.ready && profilesReady
+    const quota = this.ctx.get('enterpriseQuota')
+    const redisReady = quota === undefined ? { ready: true } : await quota.readiness()
+    const allUp = mysqlReady.ready && catalogReady.ready && profilesReady && redisReady.ready
     return jsonResponse({
       status: allUp ? 'UP' : 'DOWN',
       checks: {
         mysql: mysqlReady.ready ? 'UP' : 'DOWN',
+        ...(quota === undefined ? {} : { redis: redisReady.ready ? 'UP' : 'DOWN' }),
         catalog: catalogReady.ready ? 'UP' : 'DOWN',
         profiles: profilesReady ? 'UP' : 'DOWN',
       },
+      activeSessions: this.ctx.enterpriseCoordinator.activeSessionCount,
       ...(catalogReady.generation === undefined ? {} : { catalogGeneration: catalogReady.generation }),
     }, allUp ? 200 : 503)
   }
@@ -177,6 +232,7 @@ export class EnterpriseHttpGateway {
       profiles: this.ctx.enterpriseProfiles.listPublic(),
       modelRoutes: pub.modelRoutes,
       mcpServers: pub.mcpServers,
+      governance: this.ctx.enterpriseGovernance.publicSummary(this.ctx.get('enterpriseQuota') !== undefined),
     }
   }
 
@@ -212,7 +268,15 @@ export class EnterpriseHttpGateway {
 
     const settled = await waitWithTimeout(admitted.wait(), body.waitTimeoutMs)
     if (settled !== undefined) {
-      return jsonResponse(settled, 200)
+      if (settled.kind === 'waiting_approval') {
+        return jsonResponse({
+          sessionId,
+          turnId: admitted.turn.turnId,
+          status: 'WAITING_APPROVAL',
+          approval: settled.approval,
+        }, 202)
+      }
+      return jsonResponse(settled.result, 200)
     }
     return jsonResponse({
       sessionId,
@@ -287,7 +351,12 @@ export class EnterpriseHttpGateway {
             finish()
             return
           }
-          if (event.type === 'turn_completed' || event.type === 'turn_failed' || event.type === 'turn_cancelled') {
+          if (
+            event.type === 'turn_completed'
+            || event.type === 'turn_failed'
+            || event.type === 'turn_cancelled'
+            || event.type === 'approval_required'
+          ) {
             finish()
           }
         }
@@ -400,10 +469,10 @@ export class EnterpriseHttpGateway {
   }
 }
 
-function jsonResponse(payload: unknown, status: number): Response {
+function jsonResponse(payload: unknown, status: number, extraHeaders: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(payload), {
     status,
-    headers: { 'content-type': 'application/json; charset=utf-8' },
+    headers: { 'content-type': 'application/json; charset=utf-8', ...extraHeaders },
   })
 }
 

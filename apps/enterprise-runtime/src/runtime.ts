@@ -15,12 +15,14 @@ import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import {
   EnterpriseCatalogService,
+  EnterpriseDeploymentSource,
   EnterpriseMcpFederation,
   EnterpriseModelResolver,
   type EnterpriseDeployment,
   type NacosConfigClient,
 } from '@dsh-enterprise/catalog-nacos'
 import { JwtAuthProvider, ProfileRegistry } from '@dsh-enterprise/core'
+import { EnterpriseGovernanceService, RedisTenantQuota } from '@dsh-enterprise/governance'
 import {
   EnterpriseMysql,
   MysqlEnterpriseStore,
@@ -57,6 +59,19 @@ export async function createEnterpriseRuntime(
   new MysqlEnterpriseStore(ctx)
   new JwtAuthProvider(ctx, deployment.runtime.auth)
   new ProfileRegistry(ctx)
+
+  if (deployment.runtime.redis !== undefined) {
+    const quota = new RedisTenantQuota(ctx, deployment.runtime.redis)
+    await quota.connectAndVerify()
+  }
+  const governance = new EnterpriseGovernanceService(ctx, deployment.runtime.governance)
+  if (catalogClient instanceof EnterpriseDeploymentSource) {
+    const offGovernance = catalogClient.onGovernanceUpdate((next) => {
+      governance.updateConfig(next)
+      ctx.logger.info('enterprise-governance: applied hot-reloaded governance configuration')
+    })
+    ctx.effect(() => offGovernance, 'enterprise-governance: unsubscribe nacos updates')
+  }
 
   const catalog = new EnterpriseCatalogService(ctx, catalogClient)
   await catalog.start()

@@ -1,15 +1,18 @@
-/** Enterprise Session & Turn execution coordinator over DSH 0.3.0-rc.5 AgentLoop and MySQL persistence. */
+/** Enterprise Session & Turn execution coordinator over DSH 0.3.0-rc.5 AgentLoop, MySQL persistence, and Governance. */
 
 import { randomUUID } from 'node:crypto'
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { AgentHandle } from '@deepseek-ai/dsh-agent'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { FrozenMcpFederationBinding } from '@dsh-enterprise/catalog-nacos'
 import {
   assertTenantAccess,
   EnterpriseError,
+  type ApprovalDecisionKind,
+  type ApprovalStatus,
+  type EnterpriseApprovalRecord,
   type EnterpriseSessionRecord,
   type EnterpriseTurnRecord,
   type FrozenSessionSnapshot,
@@ -21,6 +24,7 @@ import {
   type TurnToolCallSummary,
   type TurnUsageSummary,
 } from '@dsh-enterprise/core'
+import { recordApprovalResolved } from '@dsh-enterprise/governance'
 
 /** Request payload for creating one tenant-owned enterprise session. */
 export interface CreateSessionInput {
@@ -39,13 +43,34 @@ export interface SubmitTurnInput {
   readonly metadata?: Readonly<Record<string, unknown>>
 }
 
+/** Request payload for approving or rejecting a pending HITL approval ticket. */
+export interface DecideApprovalInput {
+  readonly decision: ApprovalDecisionKind
+  readonly reason?: string
+  readonly waitTimeoutMs?: number
+}
+
+/** Non-blocking or terminal outcome returned by waiting on an admitted turn. */
+export type TurnWaitOutcome =
+  | { readonly kind: 'settled'; readonly result: TurnResult }
+  | { readonly kind: 'waiting_approval'; readonly approval: EnterpriseApprovalRecord }
+
+/** Outcome of submitting a human decision on a suspended HITL turn. */
+export interface DecideApprovalOutcome {
+  readonly approval: EnterpriseApprovalRecord
+  readonly turn: TurnResult | null
+  readonly status: 'COMPLETED' | 'FAILED' | 'CANCELLED' | 'RUNNING' | 'WAITING_APPROVAL'
+}
+
 /** Live stream observer registered by an SSE connection. */
 export type TurnEventListener = (event: RuntimeEventDto) => void
 
 interface LiveSessionState {
-  readonly record: EnterpriseSessionRecord
+  record: EnterpriseSessionRecord
   readonly handle: AgentHandle
+  readonly agentCtx: Context
   readonly mcpBinding: FrozenMcpFederationBinding
+  activeTenant: TenantContext
   structuredOutput: Readonly<Record<string, unknown>> | null
   currentTurnId: string | null
 }
@@ -55,10 +80,12 @@ interface ActiveTurnTracker {
   readonly sessionId: string
   readonly requestId: string
   readonly startedAt: string
-  readonly completion: Promise<TurnResult>
-  readonly resolve: (result: TurnResult) => void
+  readonly completion: Promise<TurnWaitOutcome>
+  readonly resolve: (outcome: TurnWaitOutcome) => void
   readonly toolCalls: TurnToolCallSummary[]
   readonly toolCallMeta: Map<string, { readonly name: string; readonly args: Readonly<Record<string, unknown>> }>
+  readonly releaseQuota: () => Promise<void>
+  pendingApproval: EnterpriseApprovalRecord | null
   finalMessage: string
   usage: TurnUsageSummary
   eventStartSeq: number | null
@@ -73,7 +100,7 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
-/** Owns live Agent handles, turn admission, SSE fan-out, and graceful shutdown draining. */
+/** Owns live Agent handles, stateless MySQL rehydration, governance hooks, HITL suspend/resume, and shutdown drain. */
 export class EnterpriseExecutionCoordinator extends Service {
   static inject = [
     'agents',
@@ -83,6 +110,7 @@ export class EnterpriseExecutionCoordinator extends Service {
     'enterpriseModelResolver',
     'enterpriseMcp',
     'enterpriseStore',
+    'enterpriseGovernance',
   ]
 
   private readonly sessions = new Map<string, LiveSessionState>()
@@ -104,6 +132,11 @@ export class EnterpriseExecutionCoordinator extends Service {
   /** Whether shutdown draining has started and new writes are rejected. */
   get draining(): boolean {
     return this.state.draining
+  }
+
+  /** Current count of live mounted Agent handles in process memory (drops to 0 when suspended). */
+  get activeSessionCount(): number {
+    return this.sessions.size
   }
 
   /** Stop admitting new sessions and turns synchronously. */
@@ -169,7 +202,7 @@ export class EnterpriseExecutionCoordinator extends Service {
 
       const sessionId = `ses_${randomUUID()}`
       let reserved = false
-      let agentHandle: AgentHandle | undefined
+      let mounted: LiveSessionState | undefined
       try {
         const record = await this.ctx.enterpriseStore.reserveSession({
           sessionId,
@@ -184,74 +217,15 @@ export class EnterpriseExecutionCoordinator extends Service {
         })
         reserved = true
 
-        const liveStateBox: { state?: LiveSessionState } = {}
-        agentHandle = await this.ctx.agents.create({
-          sessionId: SessionId(sessionId),
-          setup: (agentCtx, agent) => {
-            const disposers: Array<() => void> = []
-            disposers.push(agentCtx.tools.restrict({ allow: [] }))
-            disposers.push(modelBinding.install(agentCtx, agent))
-            disposers.push(agentCtx.systemPrompt.suppressRuntimeContext())
-            disposers.push(agentCtx.systemPrompt.section({
-              name: 'enterprise:profile',
-              order: 0,
-              complete: true,
-              text: profile.systemPrompt,
-            }))
-
-            const disposeMcp = mcpBinding.install(agentCtx)
-
-            if (profile.output.mode === 'structured_tool') {
-              const spec = profile.output
-              const structuredTool: ToolDefinition = {
-                name: spec.toolName,
-                description: spec.description,
-                parameters: spec.parameters,
-                output: {
-                  schema: {},
-                  render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
-                },
-                execute: (args) => {
-                  const validated = spec.validate(args)
-                  if (liveStateBox.state !== undefined) {
-                    liveStateBox.state.structuredOutput = validated
-                  }
-                  return Promise.resolve(validated)
-                },
-                presentCall: () => ({ card: 'generic', title: spec.toolName, kind: 'other' }),
-              }
-              disposers.push(agentCtx.tools.register(structuredTool))
-            }
-
-            // Enforce declarative per-turn step limit without modifying DSH agent-loop.
-            disposers.push(agentCtx.on('agent/pre-step', async (payload, next) => {
-              if (payload.step > profile.limits.maxStepsPerTurn) {
-                return { kind: 'reject' }
-              }
-              return await next()
-            }))
-
-            agentCtx.effect(() => async () => {
-              for (const dispose of disposers.reverse()) dispose()
-              await disposeMcp()
-            }, `enterprise-session:${sessionId}`)
-          },
-        })
-
+        mounted = await this.mountAgent(record, tenant, 'create', modelBinding, mcpBinding)
         const activeRecord = await this.ctx.enterpriseStore.activateSession(sessionId)
-        const state: LiveSessionState = {
-          record: activeRecord,
-          handle: agentHandle,
-          mcpBinding,
-          structuredOutput: null,
-          currentTurnId: null,
-        }
-        liveStateBox.state = state
-        this.sessions.set(sessionId, state)
-        return record.status === 'ACTIVE' ? record : activeRecord
+        mounted.record = activeRecord
+        this.sessions.set(sessionId, mounted)
+        return activeRecord
       } catch (error) {
-        if (agentHandle !== undefined) {
-          await agentHandle.dispose().catch(() => undefined)
+        if (mounted !== undefined) {
+          this.sessions.delete(sessionId)
+          await mounted.handle.dispose().catch(() => undefined)
         } else {
           await mcpBinding.close().catch(() => undefined)
         }
@@ -295,101 +269,267 @@ export class EnterpriseExecutionCoordinator extends Service {
     return turn
   }
 
+  /** List approval tickets owned by the caller's tenant and workspace. */
+  async listApprovals(
+    tenant: TenantContext,
+    status?: ApprovalStatus,
+    limit = 50,
+  ): Promise<readonly EnterpriseApprovalRecord[]> {
+    return await this.ctx.enterpriseStore.listApprovals(tenant.tenantId, tenant.workspaceId, status, limit)
+  }
+
+  /** Fetch one approval ticket after verifying tenant + workspace ownership. */
+  async getApproval(tenant: TenantContext, approvalId: string): Promise<EnterpriseApprovalRecord> {
+    const approval = await this.ctx.enterpriseStore.getApproval(approvalId)
+    if (approval === undefined) throw new EnterpriseError('APPROVAL_NOT_FOUND', 'Approval ticket not found', false)
+    assertTenantAccess(tenant, approval)
+    return approval
+  }
+
   /**
-   * Admit an idempotent turn and start asynchronous execution on the live Agent.
-   * Returns immediately with the admitted turn plus an optional promise for terminal completion.
+   * Admit an idempotent turn, enforce Redis tenant quotas, transparently rehydrate from MySQL if needed,
+   * and start asynchronous Agent execution.
    */
   async submitTurn(
     tenant: TenantContext,
     sessionId: string,
     input: SubmitTurnInput,
-  ): Promise<{ turn: EnterpriseTurnRecord; replayed: boolean; wait: () => Promise<TurnResult> }> {
+  ): Promise<{ turn: EnterpriseTurnRecord; replayed: boolean; wait: () => Promise<TurnWaitOutcome> }> {
     this.assertAccepting()
     const session = await this.getSession(tenant, sessionId)
     if (this.activeTurns.size >= this.config.maxActiveTurns) {
       throw new EnterpriseError('RUNTIME_CAPACITY_EXCEEDED', 'Maximum active turns reached', true)
     }
 
-    const admitted = await this.ctx.enterpriseStore.admitTurn({
-      sessionId: session.sessionId,
-      tenantId: tenant.tenantId,
-      idempotencyKey: input.idempotencyKey,
-      requestId: input.requestId,
-      inputMessageId: input.messageId,
-      inputPayload: {
-        content: input.content,
-        ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
-      },
-    })
-
-    if (admitted.replayed) {
-      const existingTracker = this.activeTurns.get(admitted.turn.turnId)
-      return {
-        turn: admitted.turn,
-        replayed: true,
-        wait: async () => {
-          if (admitted.turn.finalResult !== null) return admitted.turn.finalResult
-          if (existingTracker !== undefined) return await existingTracker.completion
-          const refreshed = await this.ctx.enterpriseStore.getTurn(admitted.turn.turnId)
-          if (refreshed?.finalResult !== null && refreshed?.finalResult !== undefined) return refreshed.finalResult
-          throw new EnterpriseError('RUNTIME_INTERNAL_ERROR', 'Turn is no longer active in this instance', true)
+    const releaseQuota = await this.acquireTenantQuota(tenant.tenantId, `slot_${randomUUID()}`)
+    let quotaHandedOff = false
+    try {
+      const admitted = await this.ctx.enterpriseStore.admitTurn({
+        sessionId: session.sessionId,
+        tenantId: tenant.tenantId,
+        idempotencyKey: input.idempotencyKey,
+        requestId: input.requestId,
+        inputMessageId: input.messageId,
+        inputPayload: {
+          content: input.content,
+          ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
         },
+      })
+
+      if (admitted.replayed) {
+        await releaseQuota()
+        const existingTracker = this.activeTurns.get(admitted.turn.turnId)
+        return {
+          turn: admitted.turn,
+          replayed: true,
+          wait: async (): Promise<TurnWaitOutcome> => {
+            if (admitted.turn.finalResult !== null) {
+              return { kind: 'settled', result: admitted.turn.finalResult }
+            }
+            if (admitted.turn.status === 'WAITING_APPROVAL' && admitted.turn.pendingApprovalId !== null) {
+              const apr = await this.ctx.enterpriseStore.getApproval(admitted.turn.pendingApprovalId)
+              if (apr !== undefined) return { kind: 'waiting_approval', approval: apr }
+            }
+            if (existingTracker !== undefined) return await existingTracker.completion
+            const refreshed = await this.ctx.enterpriseStore.getTurn(admitted.turn.turnId)
+            if (refreshed?.finalResult !== null && refreshed?.finalResult !== undefined) {
+              return { kind: 'settled', result: refreshed.finalResult }
+            }
+            throw new EnterpriseError('RUNTIME_INTERNAL_ERROR', 'Turn is no longer active in this instance', true)
+          },
+        }
       }
-    }
 
-    const live = this.sessions.get(sessionId)
-    if (live === undefined) {
-      const failedResult = buildFailedResult(
+      const live = await this.ensureSessionMounted(session, tenant)
+      const tracker = this.createTurnTracker(admitted.turn.turnId, sessionId, input.requestId, releaseQuota)
+      quotaHandedOff = true
+      this.activeTurns.set(admitted.turn.turnId, tracker)
+      live.currentTurnId = admitted.turn.turnId
+      live.structuredOutput = null
+
+      const startSeq = Number(live.handle.agent.session.seq)
+      tracker.eventStartSeq = startSeq
+      await this.ctx.enterpriseStore.markTurnRunning(admitted.turn.turnId, startSeq)
+
+      this.emitToListeners(sessionId, {
         sessionId,
-        admitted.turn.turnId,
-        input.requestId,
-        new EnterpriseError('SESSION_BUSY', 'Session is not mounted on this runtime instance', true),
-      )
-      await this.ctx.enterpriseStore.completeTurn(sessionId, admitted.turn.turnId, failedResult, session.nextSequence)
-      throw new EnterpriseError('SESSION_BUSY', 'Session is not mounted on this runtime instance', true)
+        turnId: admitted.turn.turnId,
+        sequence: startSeq,
+        type: 'accepted',
+        time: tracker.startedAt,
+        data: { turnId: admitted.turn.turnId, status: 'RUNNING' },
+      })
+
+      void this.driveTurn(live, tracker, createUserMessage({
+        content: [{ type: 'text', text: input.content }],
+        source: { kind: 'user' },
+      }))
+
+      return {
+        turn: { ...admitted.turn, status: 'RUNNING', startedAt: tracker.startedAt },
+        replayed: false,
+        wait: () => tracker.completion,
+      }
+    } catch (error) {
+      if (!quotaHandedOff) await releaseQuota()
+      throw error
     }
+  }
 
-    const deferred = Promise.withResolvers<TurnResult>()
-    const startedAt = new Date().toISOString()
-    const tracker: ActiveTurnTracker = {
-      turnId: admitted.turn.turnId,
-      sessionId,
-      requestId: input.requestId,
-      startedAt,
-      completion: deferred.promise,
-      resolve: deferred.resolve,
-      toolCalls: [],
-      toolCallMeta: new Map(),
-      finalMessage: '',
-      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
-      eventStartSeq: null,
-      eventEndSeq: null,
-      cancelled: false,
-      error: null,
-    }
-    this.activeTurns.set(admitted.turn.turnId, tracker)
-    live.currentTurnId = admitted.turn.turnId
-    live.structuredOutput = null
+  /**
+   * Process an authorized human approver's `approve` or `reject` decision on a suspended HITL ticket:
+   * - Verifies tenant isolation, approver role, and four-eyes separation
+   * - Atomically resolves `ent_approval` and transitions `ent_turn` back to `RUNNING`
+   * - Rehydrates the suspended Session from MySQL (`ctx.agents.resume`) even across process restarts
+   * - On `approve`: executes the exact frozen `(toolName, arguments)` via a one-shot permit + post-execute redaction
+   * - Resumes the Agent to produce the final response and settles the turn
+   */
+  async decideApproval(
+    approver: TenantContext,
+    approvalId: string,
+    input: DecideApprovalInput,
+  ): Promise<DecideApprovalOutcome> {
+    this.assertAccepting()
+    return await this.trackMutation(async () => {
+      const approval = await this.ctx.enterpriseStore.getApproval(approvalId)
+      if (approval === undefined) {
+        throw new EnterpriseError('APPROVAL_NOT_FOUND', 'Approval ticket not found', false)
+      }
+      this.ctx.enterpriseGovernance.assertApproverAuthorized(approver, approval)
 
-    const startSeq = Number(live.handle.agent.session.seq)
-    tracker.eventStartSeq = startSeq
-    await this.ctx.enterpriseStore.markTurnRunning(admitted.turn.turnId, startSeq)
+      const session = await this.getSession(approver, approval.sessionId)
+      const turn = await this.ctx.enterpriseStore.getTurn(approval.turnId)
+      if (turn === undefined) {
+        throw new EnterpriseError('TURN_NOT_FOUND', 'Owning turn for approval was not found', false)
+      }
 
-    this.emitToListeners(sessionId, {
-      sessionId,
-      turnId: admitted.turn.turnId,
-      sequence: startSeq,
-      type: 'accepted',
-      time: startedAt,
-      data: { turnId: admitted.turn.turnId, status: 'RUNNING' },
+      const decisionReason = input.reason?.trim() || (input.decision === 'approve' ? 'Approved by operator' : 'Rejected by operator')
+      let currentApproval = await this.ctx.enterpriseStore.resolveApproval({
+        approvalId,
+        decision: input.decision,
+        decidedBy: approver.subject,
+        decisionReason,
+      })
+
+      const releaseQuota = await this.acquireTenantQuota(approver.tenantId, `apr_${approvalId}`)
+      let quotaHandedOff = false
+      try {
+        const live = await this.ensureSessionMounted(session, approver)
+        const tracker = this.createTurnTracker(turn.turnId, session.sessionId, turn.requestId, releaseQuota)
+        quotaHandedOff = true
+        tracker.eventStartSeq = turn.eventStartSequence ?? Number(live.handle.agent.session.seq)
+        this.activeTurns.set(turn.turnId, tracker)
+        live.currentTurnId = turn.turnId
+        live.structuredOutput = null
+
+        let followupText: string
+        if (input.decision === 'approve') {
+          const revokePermit = this.ctx.enterpriseGovernance.grantApprovedExecutionPermit(session.sessionId, {
+            approvalId,
+            toolName: approval.toolName,
+            argsHash: approval.argsHash,
+          })
+          try {
+            const batch = await live.agentCtx.tools.execute({
+              calls: [{
+                type: 'tool-call',
+                id: ToolCallId(approval.toolCallId),
+                name: approval.toolName,
+                arguments: JSON.stringify(approval.arguments),
+              }],
+              signal: AbortSignal.timeout(60_000),
+              agent: live.handle.agent,
+            })
+            const outcome = batch.results[0]?.result
+            const execFailed = outcome === undefined || outcome.isError
+            const contentSummary = outcome === undefined
+              ? 'Tool returned no result'
+              : outcome.content
+                .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+                .map(b => b.text)
+                .join('\n')
+            const resultPayload = !execFailed && 'value' in outcome ? outcome.value : contentSummary
+
+            tracker.toolCalls.push({
+              callId: approval.toolCallId,
+              name: approval.toolName,
+              arguments: approval.arguments,
+              status: execFailed ? 'failed' : 'completed',
+              result: resultPayload,
+            })
+
+            currentApproval = await this.ctx.enterpriseStore.markApprovalExecuted(approvalId, {
+              status: execFailed ? 'failed' : 'completed',
+              output: resultPayload,
+            })
+
+            recordApprovalResolved(live.handle.agent.session, {
+              approvalId,
+              turnId: turn.turnId,
+              toolCallId: approval.toolCallId,
+              toolName: approval.toolName,
+              decision: 'approve',
+              decidedBy: approver.subject,
+              decisionReason,
+              executed: true,
+            })
+
+            followupText = [
+              `Human approval ${approvalId} was APPROVED by ${approver.subject} (${decisionReason}).`,
+              `The runtime executed approved tool "${approval.toolName}" with frozen arguments ${JSON.stringify(approval.arguments)}.`,
+              `Execution status: ${execFailed ? 'failed' : 'completed'}.`,
+              `Sanitized tool output: ${typeof resultPayload === 'string' ? resultPayload : JSON.stringify(resultPayload)}`,
+              'Do NOT call this write tool again; summarize the outcome clearly for the user.',
+            ].join('\n')
+          } finally {
+            revokePermit()
+          }
+        } else {
+          recordApprovalResolved(live.handle.agent.session, {
+            approvalId,
+            turnId: turn.turnId,
+            toolCallId: approval.toolCallId,
+            toolName: approval.toolName,
+            decision: 'reject',
+            decidedBy: approver.subject,
+            decisionReason,
+            executed: false,
+          })
+
+          followupText = [
+            `Human approval ${approvalId} for tool "${approval.toolName}" was REJECTED by ${approver.subject}.`,
+            `Rejection reason: ${decisionReason}.`,
+            'Do NOT retry or invoke this tool; acknowledge the rejection and suggest safe next steps.',
+          ].join('\n')
+        }
+
+        const followupMessage = createUserMessage({
+          content: [{ type: 'text', text: followupText }],
+          source: { kind: 'enterprise-approval', approvalId },
+        })
+        void this.driveTurn(live, tracker, followupMessage)
+
+        const waitMs = input.waitTimeoutMs ?? 30_000
+        if (waitMs === 0) {
+          return { approval: currentApproval, turn: null, status: 'RUNNING' }
+        }
+        const waited = await waitWithTimeout(tracker.completion, waitMs)
+        if (waited === undefined) {
+          return { approval: currentApproval, turn: null, status: 'RUNNING' }
+        }
+        if (waited.kind === 'waiting_approval') {
+          return { approval: waited.approval, turn: null, status: 'WAITING_APPROVAL' }
+        }
+        return {
+          approval: currentApproval,
+          turn: waited.result,
+          status: waited.result.status,
+        }
+      } catch (error) {
+        if (!quotaHandedOff) await releaseQuota()
+        throw error
+      }
     })
-
-    void this.driveTurn(live, tracker, input)
-    return {
-      turn: { ...admitted.turn, status: 'RUNNING', startedAt },
-      replayed: false,
-      wait: () => tracker.completion,
-    }
   }
 
   /** Request cooperative cancellation for an active turn owned by the caller's tenant. */
@@ -419,20 +559,241 @@ export class EnterpriseExecutionCoordinator extends Service {
     }
   }
 
+  /** Ensure `session` is mounted in process memory, transparently rehydrating from MySQL when absent. */
+  private async ensureSessionMounted(
+    record: EnterpriseSessionRecord,
+    tenant: TenantContext,
+  ): Promise<LiveSessionState> {
+    const existing = this.sessions.get(record.sessionId)
+    if (existing !== undefined) {
+      existing.activeTenant = tenant
+      return existing
+    }
+    const modelSelection: ModelSelection = {
+      routeRef: record.frozenSnapshot.model.routeRef,
+      configVersion: record.frozenSnapshot.model.configVersion,
+      model: record.frozenSnapshot.model.model,
+      ...(record.frozenSnapshot.model.reasoningEffort === undefined
+        ? {}
+        : { reasoningEffort: record.frozenSnapshot.model.reasoningEffort }),
+    }
+    const mcpSelections: McpBindingSelection[] = record.frozenSnapshot.mcpServers.map(s => ({
+      serverRef: s.serverRef,
+      configVersion: s.configVersion,
+    }))
+    const modelBinding = this.ctx.enterpriseModelResolver.resolve(modelSelection)
+    const mcpBinding = await this.ctx.enterpriseMcp.freeze(mcpSelections)
+    try {
+      const mounted = await this.mountAgent(record, tenant, 'resume', modelBinding, mcpBinding)
+      this.sessions.set(record.sessionId, mounted)
+      return mounted
+    } catch (error) {
+      await mcpBinding.close().catch(() => undefined)
+      throw error
+    }
+  }
+
+  private async mountAgent(
+    record: EnterpriseSessionRecord,
+    tenant: TenantContext,
+    mode: 'create' | 'resume',
+    modelBinding: ReturnType<Context['enterpriseModelResolver']['resolve']>,
+    mcpBinding: FrozenMcpFederationBinding,
+  ): Promise<LiveSessionState> {
+    const profile = this.ctx.enterpriseProfiles.require(record.profileId)
+    const sessionId = record.sessionId
+    const stateBox: { state?: LiveSessionState; agentCtx?: Context } = {}
+
+    const setup = (agentCtx: Context, agent: AgentHandle['agent']): void => {
+      stateBox.agentCtx = agentCtx
+      const disposers: Array<() => void> = []
+      disposers.push(agentCtx.tools.restrict({ allow: [] }))
+      disposers.push(modelBinding.install(agentCtx, agent))
+      disposers.push(agentCtx.systemPrompt.suppressRuntimeContext())
+      disposers.push(agentCtx.systemPrompt.section({
+        name: 'enterprise:profile',
+        order: 0,
+        complete: true,
+        text: profile.systemPrompt,
+      }))
+
+      const disposeMcp = mcpBinding.install(agentCtx)
+
+      if (profile.output.mode === 'structured_tool') {
+        const spec = profile.output
+        const structuredTool: ToolDefinition = {
+          name: spec.toolName,
+          description: spec.description,
+          parameters: spec.parameters,
+          output: {
+            schema: {},
+            render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+          },
+          execute: (args) => {
+            const validated = spec.validate(args)
+            if (stateBox.state !== undefined) {
+              stateBox.state.structuredOutput = validated
+            }
+            return Promise.resolve(validated)
+          },
+          presentCall: () => ({ card: 'generic', title: spec.toolName, kind: 'other' }),
+        }
+        disposers.push(agentCtx.tools.register(structuredTool))
+      }
+
+      // Install Slice 2 Governance: Monotonic ToolGuard, HITL suspend, and post-execute redaction.
+      disposers.push(this.ctx.enterpriseGovernance.installOnAgent(agentCtx, {
+        sessionId,
+        getTenant: () => stateBox.state?.activeTenant ?? tenant,
+        profile,
+        getTurnId: () => stateBox.state?.currentTurnId ?? null,
+        getSession: () => agent.session,
+        onApprovalRequired: async (trigger) => {
+          const currentTurnId = stateBox.state?.currentTurnId
+          if (currentTurnId === null || currentTurnId === undefined) {
+            throw new EnterpriseError('RUNTIME_INTERNAL_ERROR', 'No active turn available to suspend for approval', true)
+          }
+          const activeTenant = stateBox.state?.activeTenant ?? tenant
+          const approval = await this.ctx.enterpriseStore.createApprovalAndSuspendTurn({
+            tenantId: record.tenantId,
+            workspaceId: record.workspaceId,
+            sessionId,
+            turnId: currentTurnId,
+            toolCallId: trigger.toolCallId,
+            toolName: trigger.toolName,
+            riskLevel: trigger.riskLevel,
+            arguments: trigger.arguments,
+            argsHash: trigger.argsHash,
+            requestedBy: activeTenant.subject,
+            reason: trigger.reason,
+            expiresAt: trigger.expiresAt,
+            eventEndSequence: Math.max(0, Number(agent.session.seq) - 1),
+          })
+          const tracker = this.activeTurns.get(currentTurnId)
+          if (tracker !== undefined) {
+            tracker.pendingApproval = approval
+          }
+          return approval
+        },
+        onPolicyDenied: (info) => {
+          const currentTurnId = stateBox.state?.currentTurnId ?? null
+          this.emitToListeners(sessionId, {
+            sessionId,
+            turnId: currentTurnId,
+            sequence: Math.max(0, Number(agent.session.seq) - 1),
+            type: 'policy_denied',
+            time: new Date().toISOString(),
+            data: info,
+          })
+        },
+      }))
+
+      // Enforce declarative per-turn step limit without modifying DSH agent-loop.
+      disposers.push(agentCtx.on('agent/pre-step', async (payload, next) => {
+        if (payload.step > profile.limits.maxStepsPerTurn) {
+          return { kind: 'reject' }
+        }
+        return await next()
+      }))
+
+      agentCtx.effect(() => async () => {
+        for (const dispose of disposers.reverse()) dispose()
+        await disposeMcp()
+      }, `enterprise-session:${sessionId}`)
+    }
+
+    const agentHandle = mode === 'create'
+      ? await this.ctx.agents.create({ sessionId: SessionId(sessionId), setup })
+      : await this.ctx.agents.resume({ resumeSessionId: SessionId(sessionId), setup })
+
+    const agentCtx = stateBox.agentCtx
+    if (agentCtx === undefined) {
+      await agentHandle.dispose().catch(() => undefined)
+      throw new Error('Agent setup did not capture scoped context')
+    }
+
+    const live: LiveSessionState = {
+      record,
+      handle: agentHandle,
+      agentCtx,
+      mcpBinding,
+      activeTenant: tenant,
+      structuredOutput: null,
+      currentTurnId: null,
+    }
+    stateBox.state = live
+    return live
+  }
+
+  private createTurnTracker(
+    turnId: string,
+    sessionId: string,
+    requestId: string,
+    releaseQuota: () => Promise<void>,
+  ): ActiveTurnTracker {
+    const deferred = Promise.withResolvers<TurnWaitOutcome>()
+    return {
+      turnId,
+      sessionId,
+      requestId,
+      startedAt: new Date().toISOString(),
+      completion: deferred.promise,
+      resolve: deferred.resolve,
+      toolCalls: [],
+      toolCallMeta: new Map(),
+      releaseQuota,
+      pendingApproval: null,
+      finalMessage: '',
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      eventStartSeq: null,
+      eventEndSeq: null,
+      cancelled: false,
+      error: null,
+    }
+  }
+
+  private async acquireTenantQuota(tenantId: string, slotId: string): Promise<() => Promise<void>> {
+    const quota = this.ctx.get('enterpriseQuota')
+    if (quota === undefined) return async () => {}
+    return await quota.enforceAndAcquireTurn(
+      tenantId,
+      slotId,
+      this.ctx.enterpriseGovernance.currentConfig().quota,
+    )
+  }
+
   private async driveTurn(
     live: LiveSessionState,
     tracker: ActiveTurnTracker,
-    input: SubmitTurnInput,
+    message: ReturnType<typeof createUserMessage>,
   ): Promise<void> {
     const agent = live.handle.agent
     const profile = this.ctx.enterpriseProfiles.require(live.record.profileId)
     try {
-      agent.followup(createUserMessage({
-        content: [{ type: 'text', text: input.content }],
-        source: { kind: 'user' },
-      }))
+      agent.followup(message)
       await agent.whenIdle()
       await this.ctx.sessionPersistence.flush()
+
+      // Durable HITL suspend: release live in-memory AgentHandle and MCP connections immediately.
+      if (tracker.pendingApproval !== null) {
+        const approval = tracker.pendingApproval
+        const seq = Math.max(tracker.eventStartSeq ?? 0, Number(agent.session.seq) - 1)
+        this.emitToListeners(tracker.sessionId, {
+          sessionId: tracker.sessionId,
+          turnId: tracker.turnId,
+          sequence: seq,
+          type: 'approval_required',
+          time: approval.createdAt,
+          data: {
+            turnId: tracker.turnId,
+            status: 'WAITING_APPROVAL',
+            approval,
+          },
+        })
+        await this.evictLiveSession(tracker.sessionId)
+        tracker.resolve({ kind: 'waiting_approval', approval })
+        return
+      }
 
       const completedAt = new Date().toISOString()
       const endSeq = Math.max(tracker.eventStartSeq ?? 0, Number(agent.session.seq) - 1)
@@ -489,7 +850,7 @@ export class EnterpriseExecutionCoordinator extends Service {
         time: completedAt,
         data: { turnId: tracker.turnId, status, result },
       })
-      tracker.resolve(result)
+      tracker.resolve({ kind: 'settled', result })
     } catch (error) {
       const domainError = error instanceof EnterpriseError
         ? error
@@ -505,12 +866,21 @@ export class EnterpriseExecutionCoordinator extends Service {
         time: failed.completedAt,
         data: { turnId: tracker.turnId, status: 'FAILED', error: failed.error },
       })
-      tracker.resolve(failed)
+      tracker.resolve({ kind: 'settled', result: failed })
     } finally {
       live.currentTurnId = null
       this.activeTurns.delete(tracker.turnId)
+      await tracker.releaseQuota().catch(() => undefined)
       this.notifyIdleWaiters()
     }
+  }
+
+  private async evictLiveSession(sessionId: string): Promise<void> {
+    const live = this.sessions.get(sessionId)
+    if (live === undefined) return
+    this.sessions.delete(sessionId)
+    await live.handle.dispose().catch(() => undefined)
+    await live.mcpBinding.close().catch(() => undefined)
   }
 
   private installEventBridges(): void {
@@ -612,7 +982,7 @@ export class EnterpriseExecutionCoordinator extends Service {
       const reason = event.data.reason
       if (reason.kind === 'error') {
         tracker.error = new EnterpriseError('MODEL_UPSTREAM_ERROR', 'Model request failed', true)
-      } else if (reason.kind === 'aborted') {
+      } else if (reason.kind === 'aborted' && tracker.pendingApproval === null) {
         tracker.cancelled = true
       }
     }
@@ -765,5 +1135,17 @@ function buildFailedResult(
     error: error.toDetail(),
     startedAt,
     completedAt: new Date().toISOString(),
+  }
+}
+
+async function waitWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<undefined>((resolve) => { timer = setTimeout(() => { resolve(undefined) }, timeoutMs) }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
   }
 }

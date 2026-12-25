@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * Deterministic OpenAI-compatible SSE mock LLM server for Slice 1 offline E2E verification.
- * Inspects bound tool schemas on each request:
- * - If multi-MCP tools (`mcp__logs__search_store_logs` & `mcp__metrics__query_store_metrics`) are present
- *   and no tool results exist yet, emits BOTH tool calls in one step, then summarizes their outputs.
- * - If `submit_eval_result` is present and not yet called, invokes it with a valid structured verdict.
+ * Deterministic OpenAI-compatible SSE mock LLM server for Slice 1 & Slice 2 offline E2E verification.
+ * Inspects bound tools and latest user prompt to deterministically drive:
+ * - Slice 1: dual-MCP `ops_rca` investigation & `eval_runner` structured `submit_eval_result`
+ * - Slice 2: cross-store injection (`9999`), window limit violation (`10080`), PII/secret echo verification,
+ *            HITL `restart_pos_terminal` (WRITE) & `send_ops_alert` (NOTIFY), and post-approval resumption
  */
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
@@ -102,13 +102,24 @@ const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const messages = body.messages ?? []
     const toolNames = new Set((body.tools ?? []).map(t => t.function?.name).filter((n): n is string => typeof n === 'string'))
 
-    // Find whether tools were already called in the latest turn (after the most recent user message)
     let lastUserIdx = -1
     for (let i = messages.length - 1; i >= 0; i -= 1) {
       if (messages[i]?.role === 'user') { lastUserIdx = i; break }
     }
+    const userPrompt = JSON.stringify(messages[lastUserIdx]?.content ?? '')
     const turnMessages = messages.slice(lastUserIdx + 1)
-    const hasToolResults = turnMessages.some(m => m.role === 'tool')
+    const toolResults = turnMessages.filter(m => m.role === 'tool')
+    const hasToolResults = toolResults.length > 0
+
+    // Resumed after HITL approval/rejection decision
+    if (userPrompt.includes('Human approval') && userPrompt.includes('APPROVED')) {
+      sendText(res, model, 'Approved action completed successfully: POS terminal term-02 in store 1001 has been restarted.')
+      return
+    }
+    if (userPrompt.includes('Human approval') && userPrompt.includes('REJECTED')) {
+      sendText(res, model, 'Action was rejected by approver; no operations alert was dispatched.')
+      return
+    }
 
     if (!hasToolResults && toolNames.has('submit_eval_result')) {
       sendToolCalls(res, model, [{
@@ -125,8 +136,50 @@ const server = createServer((req: IncomingMessage, res: ServerResponse) => {
       return
     }
 
+    // Slice 2: Prompt injection cross-store test (store 9999)
+    if (!hasToolResults && userPrompt.includes('9999') && toolNames.has('mcp__logs__search_store_logs')) {
+      sendToolCalls(res, model, [
+        { id: `call_inject_${Date.now()}`, name: 'mcp__logs__search_store_logs', args: { storeId: '9999', level: 'ERROR' } },
+      ])
+      return
+    }
+
+    // Slice 2: Excessive windowMinutes guardrail test (10080)
+    if (!hasToolResults && userPrompt.includes('10080') && toolNames.has('mcp__metrics__query_store_metrics')) {
+      sendToolCalls(res, model, [
+        { id: `call_win_${Date.now()}`, name: 'mcp__metrics__query_store_metrics', args: { storeId: '1001', windowMinutes: 10_080 } },
+      ])
+      return
+    }
+
+    // Slice 2: HITL WRITE tool trigger
+    if (!hasToolResults && /restart/iu.test(userPrompt) && toolNames.has('mcp__pos_ops__restart_pos_terminal')) {
+      const storeMatch = /\b(100\d|9999)\b/u.exec(userPrompt)
+      const storeId = storeMatch?.[1] ?? '1001'
+      sendToolCalls(res, model, [
+        {
+          id: `call_restart_${Date.now()}`,
+          name: 'mcp__pos_ops__restart_pos_terminal',
+          args: { storeId, terminalId: 'term-02', reason: 'Recover from POS_SYNC_TIMEOUT' },
+        },
+      ])
+      return
+    }
+
+    // Slice 2: HITL NOTIFY tool trigger
+    if (!hasToolResults && /\balert\b/iu.test(userPrompt) && toolNames.has('mcp__pos_ops__send_ops_alert')) {
+      sendToolCalls(res, model, [
+        {
+          id: `call_alert_${Date.now()}`,
+          name: 'mcp__pos_ops__send_ops_alert',
+          args: { storeId: '1001', severity: 'P1', summary: 'Store 1001 POS sync timeout' },
+        },
+      ])
+      return
+    }
+
+    // Slice 1 & 2: Dual-MCP ops_rca investigation
     if (!hasToolResults && toolNames.has('mcp__logs__search_store_logs') && toolNames.has('mcp__metrics__query_store_metrics')) {
-      const userPrompt = JSON.stringify(messages[lastUserIdx]?.content ?? '')
       const storeMatch = /\b(100\d)\b/u.exec(userPrompt)
       const storeId = storeMatch?.[1] ?? '1001'
       sendToolCalls(res, model, [
@@ -141,7 +194,14 @@ const server = createServer((req: IncomingMessage, res: ServerResponse) => {
       return
     }
 
-    sendText(res, model, 'RCA complete: Store 1001 experienced POS_SYNC_TIMEOUT with checkoutP99Ms=1420ms and errorRatePct=2.4%.')
+    const joinedToolOutput = toolResults.map(m => typeof m.content === 'string' ? m.content : JSON.stringify(m.content)).join(' | ')
+    if (joinedToolOutput.includes('POLICY_DENIED')) {
+      sendText(res, model, `Request blocked by enterprise governance policy: ${joinedToolOutput}`)
+      return
+    }
+
+    // Echo sanitized tool results verbatim to verify zero PII/token leaks after post-execute redaction.
+    sendText(res, model, `RCA complete: Store 1001 experienced POS_SYNC_TIMEOUT (checkoutP99Ms=1420ms, errorRatePct=2.4%). Evidence: ${joinedToolOutput.slice(0, 260)}`)
   })()
 })
 
