@@ -16,6 +16,40 @@ export type EnterpriseTurnStatus =
   | 'FAILED'
   | 'CANCELLED'
 
+/** Governance risk level assigned to each tool call. */
+export type ToolRiskLevel = 'READ' | 'NOTIFY' | 'WRITE' | 'DENY'
+
+/** Lifecycle states for a durable HITL approval ticket. */
+export type ApprovalStatus = 'PENDING' | 'APPROVED' | 'EXECUTED' | 'REJECTED' | 'EXPIRED'
+
+/** Decision submitted by an authorized human approver. */
+export type ApprovalDecisionKind = 'approve' | 'reject'
+
+/** Durable HITL approval ticket stored in `ent_approval`. */
+export interface EnterpriseApprovalRecord {
+  readonly approvalId: string
+  readonly tenantId: string
+  readonly workspaceId: string
+  readonly sessionId: string
+  readonly turnId: string
+  readonly toolCallId: string
+  readonly toolName: string
+  readonly riskLevel: 'NOTIFY' | 'WRITE'
+  readonly arguments: Readonly<Record<string, unknown>>
+  readonly argsHash: string
+  readonly status: ApprovalStatus
+  readonly requestedBy: string
+  readonly reason: string
+  readonly decidedBy: string | null
+  readonly decisionReason: string | null
+  readonly executionResult: unknown
+  readonly expiresAt: string
+  readonly decidedAt: string | null
+  readonly executedAt: string | null
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
 /** Client-selected versioned model route for session creation. */
 export interface ModelSelection {
   readonly routeRef: string
@@ -135,6 +169,7 @@ export interface EnterpriseTurnRecord {
   readonly completedAt: string | null
   readonly eventStartSequence: number | null
   readonly eventEndSequence: number | null
+  readonly pendingApprovalId: string | null
   readonly cancelRequestedAt: string | null
   readonly createdAt: string
 }
@@ -155,6 +190,16 @@ export interface PublicMcpServer {
   readonly transport: 'streamable-http'
 }
 
+/** Sanitized public governance summary advertised by `/v1/capabilities`. */
+export interface PublicGovernanceSummary {
+  readonly defaultRisk: ToolRiskLevel
+  readonly policyRuleCount: number
+  readonly redactionEnabled: boolean
+  readonly hitlEnabled: boolean
+  readonly preventSelfApproval: boolean
+  readonly quotaEnabled: boolean
+}
+
 /** Sanitized capabilities response returned by `GET /v1/capabilities`. */
 export interface CapabilitiesDto {
   readonly runtimeProvider: string
@@ -162,6 +207,7 @@ export interface CapabilitiesDto {
   readonly profiles: readonly PublicProfileSummary[]
   readonly modelRoutes: readonly PublicModelRoute[]
   readonly mcpServers: readonly PublicMcpServer[]
+  readonly governance?: PublicGovernanceSummary
 }
 
 /** Stable SSE / event-page projection item. */

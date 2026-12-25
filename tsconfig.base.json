@@ -34,6 +34,8 @@
       "@dsh-enterprise/store-mysql/*": ["./packages/enterprise/store-mysql/src/*"],
       "@dsh-enterprise/catalog-nacos": ["./packages/enterprise/catalog-nacos/src/index.ts"],
       "@dsh-enterprise/catalog-nacos/*": ["./packages/enterprise/catalog-nacos/src/*"],
+      "@dsh-enterprise/governance": ["./packages/enterprise/governance/src/index.ts"],
+      "@dsh-enterprise/governance/*": ["./packages/enterprise/governance/src/*"],
       "@deepseek-ai/dsh-desktop-publisher/*": ["./apps/desktop-publisher/src/*"],
       "@deepseek-ai/dsh-client-script-realm": ["./packages/client/script-realm/src/index.ts"],
       "@deepseek-ai/dsh-client-script-realm/client": ["./packages/client/script-realm/src/client/index.ts"],

@@ -37,6 +37,7 @@ describe('@dsh-enterprise/store-mysql (MySQL 8 DML-only integration)', () => {
 
   afterAll(async () => {
     for (const id of createdSessionIds) {
+      await db.execute('DELETE FROM ent_approval WHERE session_id = ?', [id]).catch(() => undefined)
       await db.execute('DELETE FROM ent_session_event WHERE session_id = ?', [id]).catch(() => undefined)
       await db.execute('DELETE FROM ent_turn WHERE session_id = ?', [id]).catch(() => undefined)
       await db.execute('DELETE FROM ent_session WHERE session_id = ?', [id]).catch(() => undefined)
@@ -201,5 +202,100 @@ describe('@dsh-enterprise/store-mysql (MySQL 8 DML-only integration)', () => {
     }, 2)
     expect(done.status).toBe('COMPLETED')
     expect((await store.getSession(id))?.activeTurnId).toBeNull()
+  })
+
+  it('persists HITL approvals with atomic PENDING -> APPROVED -> EXECUTED and expiry enforcement', async () => {
+    const id = `ses_apr_${randomUUID()}`
+    createdSessionIds.push(id)
+
+    await store.reserveSession({
+      sessionId: id,
+      tenantId: 'tenant-apr',
+      workspaceId: 'ws-prod',
+      ownerSubject: 'alice',
+      principalType: 'human',
+      profileId: 'ops_rca',
+      profileVersion: '1.0.0',
+      frozenSnapshot: sampleSnapshot,
+    })
+    await store.activateSession(id)
+
+    const admitted = await store.admitTurn({
+      sessionId: id,
+      tenantId: 'tenant-apr',
+      idempotencyKey: 'k-apr-1',
+      requestId: 'req-apr-1',
+      inputMessageId: 'msg-apr-1',
+      inputPayload: { content: 'restart terminal 02' },
+    })
+    await store.markTurnRunning(admitted.turn.turnId, 0)
+
+    const approval = await store.createApprovalAndSuspendTurn({
+      tenantId: 'tenant-apr',
+      workspaceId: 'ws-prod',
+      sessionId: id,
+      turnId: admitted.turn.turnId,
+      toolCallId: 'call_1',
+      toolName: 'mcp__pos_ops__restart_pos_terminal',
+      riskLevel: 'WRITE',
+      arguments: { storeId: '1001', terminalId: 'term-02' },
+      argsHash: 'b'.repeat(64),
+      requestedBy: 'alice',
+      reason: 'WRITE tool requires human approval',
+      expiresAt: new Date(Date.now() + 60_000),
+      eventEndSequence: 4,
+    })
+    expect(approval.status).toBe('PENDING')
+    const suspendedTurn = await store.getTurn(admitted.turn.turnId)
+    expect(suspendedTurn?.status).toBe('WAITING_APPROVAL')
+    expect(suspendedTurn?.pendingApprovalId).toBe(approval.approvalId)
+
+    const pendingList = await store.listApprovals('tenant-apr', 'ws-prod', 'PENDING')
+    expect(pendingList.some(a => a.approvalId === approval.approvalId)).toBe(true)
+
+    const approved = await store.resolveApproval({
+      approvalId: approval.approvalId,
+      decision: 'approve',
+      decidedBy: 'carol',
+      decisionReason: 'Verified maintenance window',
+    })
+    expect(approved.status).toBe('APPROVED')
+    expect(approved.decidedBy).toBe('carol')
+
+    // Duplicate resolution must reject with APPROVAL_ALREADY_RESOLVED
+    await expect(store.resolveApproval({
+      approvalId: approval.approvalId,
+      decision: 'reject',
+      decidedBy: 'carol',
+      decisionReason: 'too late',
+    })).rejects.toMatchObject({ code: 'APPROVAL_ALREADY_RESOLVED', httpStatus: 409 })
+
+    const executed = await store.markApprovalExecuted(approval.approvalId, { restarted: true })
+    expect(executed.status).toBe('EXECUTED')
+    expect(executed.executionResult).toEqual({ restarted: true })
+
+    // Expired ticket rejects with APPROVAL_EXPIRED (410)
+    const expired = await store.createApprovalAndSuspendTurn({
+      tenantId: 'tenant-apr',
+      workspaceId: 'ws-prod',
+      sessionId: id,
+      turnId: admitted.turn.turnId,
+      toolCallId: 'call_2',
+      toolName: 'mcp__pos_ops__send_ops_alert',
+      riskLevel: 'NOTIFY',
+      arguments: { storeId: '1001' },
+      argsHash: 'c'.repeat(64),
+      requestedBy: 'alice',
+      reason: 'NOTIFY tool requires approval',
+      expiresAt: new Date(Date.now() - 1_000),
+      eventEndSequence: 5,
+    })
+    await expect(store.resolveApproval({
+      approvalId: expired.approvalId,
+      decision: 'approve',
+      decidedBy: 'carol',
+      decisionReason: 'late approval',
+    })).rejects.toMatchObject({ code: 'APPROVAL_EXPIRED', httpStatus: 410 })
+    expect((await store.getApproval(expired.approvalId))?.status).toBe('EXPIRED')
   })
 })

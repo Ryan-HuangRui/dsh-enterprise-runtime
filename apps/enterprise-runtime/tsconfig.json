@@ -26,6 +26,7 @@
     { "path": "../../packages/host/webserver" },
     { "path": "../../packages/enterprise/core" },
     { "path": "../../packages/enterprise/store-mysql" },
-    { "path": "../../packages/enterprise/catalog-nacos" }
+    { "path": "../../packages/enterprise/catalog-nacos" },
+    { "path": "../../packages/enterprise/governance" }
   ]
 }

@@ -31,6 +31,7 @@
     "@deepseek-ai/dsh-tools": "workspace:*",
     "@dsh-enterprise/catalog-nacos": "workspace:*",
     "@dsh-enterprise/core": "workspace:*",
+    "@dsh-enterprise/governance": "workspace:*",
     "@dsh-enterprise/store-mysql": "workspace:*",
     "jose": "^6.0.11",
     "js-yaml": "4.3.2",

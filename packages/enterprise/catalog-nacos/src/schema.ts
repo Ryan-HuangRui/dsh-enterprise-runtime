@@ -34,6 +34,61 @@ const mcpServerSchema = z.object({
   auth: z.object({ headers: headerMap }).strict(),
 }).strict()
 
+/** Schema for a single tool risk classification rule. */
+export const toolPolicyRuleSchema = z.object({
+  match: nonEmpty,
+  risk: z.enum(['READ', 'NOTIFY', 'WRITE', 'DENY']),
+  requireApproval: z.boolean().optional(),
+  allowedRoles: z.array(nonEmpty).optional(),
+  reason: nonEmpty.optional(),
+}).strict()
+
+/** Schema for hot-reloadable governance policy, guardrails, redaction, HITL, and tenant quotas. */
+export const enterpriseGovernanceConfigSchema = z.object({
+  defaultRisk: z.enum(['READ', 'NOTIFY', 'WRITE', 'DENY']).default('READ'),
+  rules: z.array(toolPolicyRuleSchema).default([]),
+  guardrails: z.object({
+    enforceStoreScope: z.boolean().default(true),
+    storeIdArgKeys: z.array(nonEmpty).default(['storeId', 'store_id']),
+    maxWindowMinutes: z.number().int().positive().default(120),
+    maxResultLimit: z.number().int().positive().default(200),
+    allowedIndexPrefixes: z.array(nonEmpty).default([]),
+  }).strict().default({
+    enforceStoreScope: true,
+    storeIdArgKeys: ['storeId', 'store_id'],
+    maxWindowMinutes: 120,
+    maxResultLimit: 200,
+    allowedIndexPrefixes: [],
+  }),
+  redaction: z.object({
+    enabled: z.boolean().default(true),
+  }).strict().default({ enabled: true }),
+  hitl: z.object({
+    enabled: z.boolean().default(true),
+    approverRoles: z.array(nonEmpty).default(['ops:approve', 'ops:admin']),
+    preventSelfApproval: z.boolean().default(true),
+    defaultTtlSeconds: z.number().int().min(30).max(86_400).default(3600),
+  }).strict().default({
+    enabled: true,
+    approverRoles: ['ops:approve', 'ops:admin'],
+    preventSelfApproval: true,
+    defaultTtlSeconds: 3600,
+  }),
+  quota: z.object({
+    enabled: z.boolean().default(true),
+    requestsPerMinutePerTenant: z.number().int().positive().default(60),
+    maxConcurrentTurnsPerTenant: z.number().int().positive().default(8),
+    concurrencyLeaseSeconds: z.number().int().min(10).max(3600).default(300),
+  }).strict().default({
+    enabled: true,
+    requestsPerMinutePerTenant: 60,
+    maxConcurrentTurnsPerTenant: 8,
+    concurrencyLeaseSeconds: 300,
+  }),
+}).strict()
+
+const DEFAULT_GOVERNANCE_CONFIG = enterpriseGovernanceConfigSchema.parse({})
+
 /** Schema for the hot-reloadable multi-model and multi-MCP Catalog section. */
 export const enterpriseCatalogSchema = z.object({
   catalogVersion: z.literal('enterprise-catalog-v1'),
@@ -85,6 +140,12 @@ export const enterpriseDeploymentSchema = z.object({
       connectionLimit: z.number().int().positive().default(10),
       migrateOnStart: z.literal(false).default(false),
     }).strict(),
+    redis: z.object({
+      url: nonEmpty.refine(v => !PLACEHOLDER_PATTERN.test(v), 'redis url must not be a placeholder'),
+      keyPrefix: nonEmpty.default('ent:'),
+      connectTimeoutMs: z.number().int().positive().default(5_000),
+    }).strict().optional(),
+    governance: enterpriseGovernanceConfigSchema.default(DEFAULT_GOVERNANCE_CONFIG),
     execution: z.object({
       maxActiveTurns: z.number().int().positive().default(16),
       eventWatchPageSize: z.number().int().positive().default(100),
@@ -106,6 +167,12 @@ export const enterpriseDeploymentSchema = z.object({
     catalog: enterpriseCatalogSchema,
   }).strict(),
 }).strict()
+
+/** Parsed validated Tool Policy rule. */
+export type EnterpriseToolPolicyRule = z.infer<typeof toolPolicyRuleSchema>
+
+/** Parsed validated Governance configuration. */
+export type EnterpriseGovernanceConfig = z.infer<typeof enterpriseGovernanceConfigSchema>
 
 /** Parsed validated Catalog document. */
 export type EnterpriseCatalogDocument = z.infer<typeof enterpriseCatalogSchema>
@@ -152,6 +219,7 @@ export function staticBootFingerprint(deployment: EnterpriseDeployment): string 
     http: deployment.runtime.http,
     auth: deployment.runtime.auth,
     mysql: deployment.runtime.mysql,
+    redis: deployment.runtime.redis ?? null,
     execution: deployment.runtime.execution,
     mcp: deployment.runtime.mcp,
   })).digest('hex')

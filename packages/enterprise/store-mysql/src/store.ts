@@ -5,6 +5,9 @@ import { Context, Service } from '@deepseek-ai/cordis'
 import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import {
   EnterpriseError,
+  type ApprovalDecisionKind,
+  type ApprovalStatus,
+  type EnterpriseApprovalRecord,
   type EnterpriseErrorDetail,
   type EnterpriseSessionRecord,
   type EnterpriseSessionStatus,
@@ -39,6 +42,32 @@ export interface AdmitTurnInput {
   readonly requestId: string
   readonly inputMessageId: string
   readonly inputPayload: Readonly<Record<string, unknown>>
+}
+
+/** Input for atomically creating a HITL approval ticket and suspending its turn. */
+export interface CreateApprovalInput {
+  readonly approvalId?: string
+  readonly tenantId: string
+  readonly workspaceId: string
+  readonly sessionId: string
+  readonly turnId: string
+  readonly toolCallId: string
+  readonly toolName: string
+  readonly riskLevel: 'NOTIFY' | 'WRITE'
+  readonly arguments: Readonly<Record<string, unknown>>
+  readonly argsHash: string
+  readonly requestedBy: string
+  readonly reason: string
+  readonly expiresAt: Date
+  readonly eventEndSequence: number
+}
+
+/** Input for atomically resolving a pending HITL approval ticket. */
+export interface ResolveApprovalInput {
+  readonly approvalId: string
+  readonly decision: ApprovalDecisionKind
+  readonly decidedBy: string
+  readonly decisionReason: string
 }
 
 /** Result of idempotent turn admission. */
@@ -82,8 +111,33 @@ interface EnterpriseTurnRow extends RowDataPacket {
   completed_at: Date | string | null
   event_start_sequence: number | string | null
   event_end_sequence: number | string | null
+  pending_approval_id: string | null
   cancel_requested_at: Date | string | null
   created_at: Date | string
+}
+
+interface EnterpriseApprovalRow extends RowDataPacket {
+  approval_id: string
+  tenant_id: string
+  workspace_id: string
+  session_id: string
+  turn_id: string
+  tool_call_id: string
+  tool_name: string
+  risk_level: 'NOTIFY' | 'WRITE'
+  arguments_json: unknown
+  args_hash: string
+  status: ApprovalStatus
+  requested_by: string
+  reason: string
+  decided_by: string | null
+  decision_reason: string | null
+  execution_result_json: unknown
+  expires_at: Date | string
+  decided_at: Date | string | null
+  executed_at: Date | string | null
+  created_at: Date | string
+  updated_at: Date | string
 }
 
 interface EnterpriseEventRow extends RowDataPacket {
@@ -302,7 +356,8 @@ export class MysqlEnterpriseStore extends Service {
              error_code = ?,
              error_detail = ?,
              completed_at = ?,
-             event_end_sequence = ?
+             event_end_sequence = ?,
+             pending_approval_id = NULL
          WHERE turn_id = ?`,
         [
           result.status,
@@ -338,6 +393,169 @@ export class MysqlEnterpriseStore extends Service {
     const rows = await this.db.query<EnterpriseTurnRow[]>('SELECT * FROM ent_turn WHERE turn_id = ?', [turnId])
     const row = rows[0]
     return row === undefined ? undefined : mapTurnRow(row)
+  }
+
+  /**
+   * Atomically persist a `PENDING` HITL approval ticket and move its turn into `WAITING_APPROVAL`.
+   * Keeps `ent_session.active_turn_id` assigned so no concurrent turn can interleave before resolution.
+   */
+  async createApprovalAndSuspendTurn(input: CreateApprovalInput): Promise<EnterpriseApprovalRecord> {
+    const approvalId = input.approvalId ?? `apr_${randomUUID()}`
+    const now = new Date()
+    return await this.db.transaction(async (conn) => {
+      await conn.execute(
+        `INSERT INTO ent_approval (
+          approval_id, tenant_id, workspace_id, session_id, turn_id,
+          tool_call_id, tool_name, risk_level, arguments_json, args_hash,
+          status, requested_by, reason, expires_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)`,
+        [
+          approvalId,
+          input.tenantId,
+          input.workspaceId,
+          input.sessionId,
+          input.turnId,
+          input.toolCallId,
+          input.toolName,
+          input.riskLevel,
+          JSON.stringify(input.arguments),
+          input.argsHash,
+          input.requestedBy,
+          input.reason,
+          input.expiresAt,
+          now,
+          now,
+        ],
+      )
+      await conn.execute(
+        `UPDATE ent_turn
+         SET status = 'WAITING_APPROVAL',
+             pending_approval_id = ?,
+             event_end_sequence = ?
+         WHERE turn_id = ?`,
+        [approvalId, input.eventEndSequence, input.turnId],
+      )
+      const [rows] = await conn.query<EnterpriseApprovalRow[]>(
+        'SELECT * FROM ent_approval WHERE approval_id = ?',
+        [approvalId],
+      )
+      const row = rows[0]
+      if (row === undefined) throw new Error('Created approval disappeared immediately after insert')
+      return mapApprovalRow(row)
+    })
+  }
+
+  /** Fetch one HITL approval ticket by id. */
+  async getApproval(approvalId: string): Promise<EnterpriseApprovalRecord | undefined> {
+    const rows = await this.db.query<EnterpriseApprovalRow[]>(
+      'SELECT * FROM ent_approval WHERE approval_id = ?',
+      [approvalId],
+    )
+    const row = rows[0]
+    return row === undefined ? undefined : mapApprovalRow(row)
+  }
+
+  /** List approval tickets owned by one tenant and workspace, optionally filtered by status. */
+  async listApprovals(
+    tenantId: string,
+    workspaceId: string,
+    status?: ApprovalStatus,
+    limit = 50,
+  ): Promise<readonly EnterpriseApprovalRecord[]> {
+    const cappedLimit = Math.max(1, Math.min(200, limit))
+    const rows = status === undefined
+      ? await this.db.query<EnterpriseApprovalRow[]>(
+        `SELECT * FROM ent_approval
+         WHERE tenant_id = ? AND workspace_id = ?
+         ORDER BY created_at DESC
+         LIMIT ?`,
+        [tenantId, workspaceId, cappedLimit],
+      )
+      : await this.db.query<EnterpriseApprovalRow[]>(
+        `SELECT * FROM ent_approval
+         WHERE tenant_id = ? AND workspace_id = ? AND status = ?
+         ORDER BY created_at DESC
+         LIMIT ?`,
+        [tenantId, workspaceId, status, cappedLimit],
+      )
+    return rows.map(mapApprovalRow)
+  }
+
+  /**
+   * Atomically resolve one `PENDING` approval ticket and move its turn back to `RUNNING`.
+   * Rejects duplicate decisions (`APPROVAL_ALREADY_RESOLVED`) and expired tickets (`APPROVAL_EXPIRED`).
+   */
+  async resolveApproval(input: ResolveApprovalInput): Promise<EnterpriseApprovalRecord> {
+    const now = new Date()
+    const outcome = await this.db.transaction<
+      { kind: 'expired' } | { kind: 'resolved'; record: EnterpriseApprovalRecord }
+    >(async (conn) => {
+      const [rows] = await conn.query<EnterpriseApprovalRow[]>(
+        'SELECT * FROM ent_approval WHERE approval_id = ? FOR UPDATE',
+        [input.approvalId],
+      )
+      const row = rows[0]
+      if (row === undefined) {
+        throw new EnterpriseError('APPROVAL_NOT_FOUND', 'Approval ticket not found', false)
+      }
+      if (row.status !== 'PENDING') {
+        throw new EnterpriseError(
+          'APPROVAL_ALREADY_RESOLVED',
+          `Approval ticket is already resolved (status=${row.status})`,
+          false,
+        )
+      }
+      const expiresAt = row.expires_at instanceof Date ? row.expires_at : new Date(row.expires_at)
+      if (expiresAt.getTime() <= now.getTime()) {
+        await conn.execute(
+          "UPDATE ent_approval SET status = 'EXPIRED', updated_at = ? WHERE approval_id = ?",
+          [now, input.approvalId],
+        )
+        return { kind: 'expired' }
+      }
+
+      const nextStatus: ApprovalStatus = input.decision === 'approve' ? 'APPROVED' : 'REJECTED'
+      await conn.execute(
+        `UPDATE ent_approval
+         SET status = ?, decided_by = ?, decision_reason = ?, decided_at = ?, updated_at = ?
+         WHERE approval_id = ?`,
+        [nextStatus, input.decidedBy, input.decisionReason, now, now, input.approvalId],
+      )
+      await conn.execute(
+        `UPDATE ent_turn
+         SET status = 'RUNNING', pending_approval_id = NULL
+         WHERE turn_id = ? AND status = 'WAITING_APPROVAL'`,
+        [row.turn_id],
+      )
+      const [updated] = await conn.query<EnterpriseApprovalRow[]>(
+        'SELECT * FROM ent_approval WHERE approval_id = ?',
+        [input.approvalId],
+      )
+      const updatedRow = updated[0]
+      if (updatedRow === undefined) throw new Error('Resolved approval disappeared immediately after update')
+      return { kind: 'resolved', record: mapApprovalRow(updatedRow) }
+    })
+    if (outcome.kind === 'expired') {
+      throw new EnterpriseError('APPROVAL_EXPIRED', 'Approval ticket has expired', false)
+    }
+    return outcome.record
+  }
+
+  /** Record sanitized execution output once an `APPROVED` tool call has run. */
+  async markApprovalExecuted(approvalId: string, executionResult: unknown): Promise<EnterpriseApprovalRecord> {
+    const now = new Date()
+    await this.db.execute(
+      `UPDATE ent_approval
+       SET status = 'EXECUTED',
+           execution_result_json = ?,
+           executed_at = ?,
+           updated_at = ?
+       WHERE approval_id = ? AND status = 'APPROVED'`,
+      [JSON.stringify(executionResult), now, now, approvalId],
+    )
+    const updated = await this.getApproval(approvalId)
+    if (updated === undefined) throw new EnterpriseError('APPROVAL_NOT_FOUND', 'Approval ticket not found', false)
+    return updated
   }
 
   /** Read paginated persisted events strictly after `afterSequence` (pass `-1` to start from sequence `0`). */
@@ -405,8 +623,35 @@ function mapTurnRow(row: EnterpriseTurnRow): EnterpriseTurnRecord {
     completedAt: row.completed_at === null ? null : toIso(row.completed_at),
     eventStartSequence: row.event_start_sequence === null ? null : Number(row.event_start_sequence),
     eventEndSequence: row.event_end_sequence === null ? null : Number(row.event_end_sequence),
+    pendingApprovalId: row.pending_approval_id,
     cancelRequestedAt: row.cancel_requested_at === null ? null : toIso(row.cancel_requested_at),
     createdAt: toIso(row.created_at),
+  }
+}
+
+function mapApprovalRow(row: EnterpriseApprovalRow): EnterpriseApprovalRecord {
+  return {
+    approvalId: row.approval_id,
+    tenantId: row.tenant_id,
+    workspaceId: row.workspace_id,
+    sessionId: row.session_id,
+    turnId: row.turn_id,
+    toolCallId: row.tool_call_id,
+    toolName: row.tool_name,
+    riskLevel: row.risk_level,
+    arguments: parseJson(row.arguments_json) as Record<string, unknown>,
+    argsHash: row.args_hash,
+    status: row.status,
+    requestedBy: row.requested_by,
+    reason: row.reason,
+    decidedBy: row.decided_by,
+    decisionReason: row.decision_reason,
+    executionResult: parseJsonOrNull(row.execution_result_json),
+    expiresAt: toIso(row.expires_at),
+    decidedAt: row.decided_at === null ? null : toIso(row.decided_at),
+    executedAt: row.executed_at === null ? null : toIso(row.executed_at),
+    createdAt: toIso(row.created_at),
+    updatedAt: toIso(row.updated_at),
   }
 }
 

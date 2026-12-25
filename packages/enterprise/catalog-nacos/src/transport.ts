@@ -5,6 +5,7 @@ import {
   serializeCatalogSection,
   staticBootFingerprint,
   type EnterpriseDeployment,
+  type EnterpriseGovernanceConfig,
 } from './schema.ts'
 
 /** Connection settings for the Nacos 3 Client API. */
@@ -183,6 +184,7 @@ export class EnterpriseDeploymentSource implements NacosConfigClient {
   #bootFingerprint: string | undefined
   #subscribed = false
   #closePromise: Promise<void> | undefined
+  readonly #governanceListeners = new Set<(config: EnterpriseGovernanceConfig) => void>()
 
   constructor(
     config: Omit<NacosV3ClientConfig, 'pollIntervalMs' | 'requestTimeoutMs'> & {
@@ -213,7 +215,13 @@ export class EnterpriseDeploymentSource implements NacosConfigClient {
     return serializeCatalogSection(await this.load())
   }
 
-  /** Poll Nacos and publish Catalog-only updates while static boot sections remain unchanged. */
+  /** Subscribe to hot-reloaded `runtime.governance` updates from Nacos polling. */
+  onGovernanceUpdate(listener: (config: EnterpriseGovernanceConfig) => void): () => void {
+    this.#governanceListeners.add(listener)
+    return () => { this.#governanceListeners.delete(listener) }
+  }
+
+  /** Poll Nacos and publish Catalog + Governance updates while static boot sections remain unchanged. */
   subscribe(listener: (content: string) => void, onError: () => void = () => {}): () => void {
     if (this.#closePromise !== undefined) throw new Error('Enterprise deployment source is closed')
     if (this.#subscribed) throw new Error('Enterprise deployment source is already subscribed')
@@ -226,6 +234,9 @@ export class EnterpriseDeploymentSource implements NacosConfigClient {
         }
         this.#deployment = next
         listener(serializeCatalogSection(next))
+        for (const govListener of this.#governanceListeners) {
+          try { govListener(next.runtime.governance) } catch { /* listener failure isolated */ }
+        }
       } catch {
         safeCallback(onError)
       }
