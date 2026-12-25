@@ -10,6 +10,7 @@ import {
   mapErrorToHttp,
   type ApprovalStatus,
   type CapabilitiesDto,
+  type OpsMemoryStatus,
   type RuntimeEventDto,
 } from '@dsh-enterprise/core'
 
@@ -19,6 +20,8 @@ export interface EnterpriseHttpConfig {
   readonly heartbeatIntervalMs: number
   readonly eventPageSize: number
   readonly maxRequestBodyBytes: number
+  readonly maxInlineTokens: number
+  readonly spillStoreEnabled: boolean
 }
 
 const nonEmpty = z.string().trim().min(1).max(128)
@@ -50,7 +53,48 @@ const approvalDecisionBodySchema = z.object({
   waitTimeoutMs: z.number().int().min(0).max(60_000).default(30_000),
 }).strict()
 
+const attachSessionBodySchema = z.object({
+  reason: z.string().trim().max(500).default('Human SRE takeover'),
+}).strict()
+
+const runPatrolBodySchema = z.object({
+  storeId: nonEmpty,
+  serviceName: nonEmpty,
+  appVersion: nonEmpty,
+  probe: z.object({
+    healthy: z.boolean(),
+    errorCode: nonEmpty.optional(),
+    observedCount: z.number().int().min(0).optional(),
+    prompt: z.string().min(1).optional(),
+  }).strict(),
+  modelSelection: z.object({
+    routeRef: nonEmpty,
+    configVersion: nonEmpty,
+    model: nonEmpty,
+    reasoningEffort: z.enum(['low', 'medium', 'high']).optional(),
+  }).strict(),
+  mcpBindings: z.array(z.object({
+    serverRef: nonEmpty,
+    configVersion: nonEmpty,
+  }).strict()).optional(),
+}).strict()
+
+const writeOpsMemoryBodySchema = z.object({
+  memoryType: z.enum(['KNOWN_NOISE', 'RUNBOOK_HINT', 'INCIDENT_PATTERN']),
+  serviceName: nonEmpty,
+  errorCode: nonEmpty,
+  appVersion: nonEmpty,
+  summary: z.string().trim().min(1).max(1024),
+  evidenceSessionId: nonEmpty,
+  evidenceEventSeq: z.number().int().min(0),
+  confidence: z.number().min(0).max(1).optional(),
+  ttlSeconds: z.number().int().min(1).max(604_800).optional(),
+  burstThreshold: z.number().int().min(1).max(100_000).optional(),
+  burstWindowSeconds: z.number().int().min(60).max(86_400).optional(),
+}).strict()
+
 const APPROVAL_STATUSES = new Set<ApprovalStatus>(['PENDING', 'APPROVED', 'EXECUTED', 'REJECTED', 'EXPIRED'])
+const OPS_MEMORY_STATUSES = new Set<OpsMemoryStatus>(['ACTIVE', 'EXPIRED', 'BROKEN_GLASS', 'REVOKED'])
 
 /** Pure Fetch-compatible HTTP & SSE gateway for the Enterprise Runtime API. */
 export class EnterpriseHttpGateway {
@@ -122,6 +166,17 @@ export class EnterpriseHttpGateway {
         return await this.handleStreamChat(request, tenant, sessionId, reqId)
       }
 
+      const attachMatch = /^\/v1\/sessions\/([^/]+)\/attach$/u.exec(url.pathname)
+      if (request.method === 'POST' && attachMatch?.[1] !== undefined) {
+        const body = await parseJsonBody(request, attachSessionBodySchema, this.config.maxRequestBodyBytes)
+        const updated = await this.ctx.enterpriseCoordinator.attachSession(
+          tenant,
+          decodeURIComponent(attachMatch[1]),
+          body.reason,
+        )
+        return jsonResponse(updated, 200)
+      }
+
       const chatMatch = /^\/v1\/sessions\/([^/]+)\/chat$/u.exec(url.pathname)
       if (request.method === 'POST' && chatMatch?.[1] !== undefined) {
         const sessionId = decodeURIComponent(chatMatch[1])
@@ -184,6 +239,64 @@ export class EnterpriseHttpGateway {
         return jsonResponse(approval, 200)
       }
 
+      if (request.method === 'POST' && url.pathname === '/v1/patrols/run') {
+        const body = await parseJsonBody(request, runPatrolBodySchema, this.config.maxRequestBodyBytes)
+        const outcome = await this.ctx.enterpriseCoordinator.runPatrol(tenant, {
+          storeId: body.storeId,
+          serviceName: body.serviceName,
+          appVersion: body.appVersion,
+          probe: {
+            healthy: body.probe.healthy,
+            ...(body.probe.errorCode === undefined ? {} : { errorCode: body.probe.errorCode }),
+            ...(body.probe.observedCount === undefined ? {} : { observedCount: body.probe.observedCount }),
+            ...(body.probe.prompt === undefined ? {} : { prompt: body.probe.prompt }),
+          },
+          modelSelection: {
+            routeRef: body.modelSelection.routeRef,
+            configVersion: body.modelSelection.configVersion,
+            model: body.modelSelection.model,
+            ...(body.modelSelection.reasoningEffort === undefined
+              ? {}
+              : { reasoningEffort: body.modelSelection.reasoningEffort }),
+          },
+          ...(body.mcpBindings === undefined ? {} : { mcpBindings: body.mcpBindings }),
+          requestId: reqId,
+        })
+        return jsonResponse(outcome, 200)
+      }
+
+      if (request.method === 'GET' && url.pathname === '/v1/ops-memory') {
+        const limit = parseOptionalInt(url.searchParams.get('limit'), 50, 1, 200)
+        const rawStatus = url.searchParams.get('status')
+        let status: OpsMemoryStatus | undefined
+        if (rawStatus !== null && rawStatus.trim().length > 0) {
+          if (!OPS_MEMORY_STATUSES.has(rawStatus as OpsMemoryStatus)) {
+            throw new EnterpriseError('INVALID_REQUEST', 'Invalid ops-memory status filter', false)
+          }
+          status = rawStatus as OpsMemoryStatus
+        }
+        const memories = await this.ctx.enterpriseOpsMemory.listMemory(tenant, status, limit)
+        return jsonResponse({ memories }, 200)
+      }
+
+      if (request.method === 'POST' && url.pathname === '/v1/ops-memory') {
+        const body = await parseJsonBody(request, writeOpsMemoryBodySchema, this.config.maxRequestBodyBytes)
+        const written = await this.ctx.enterpriseOpsMemory.writeMemory(tenant, {
+          memoryType: body.memoryType,
+          serviceName: body.serviceName,
+          errorCode: body.errorCode,
+          appVersion: body.appVersion,
+          summary: body.summary,
+          evidenceSessionId: body.evidenceSessionId,
+          evidenceEventSeq: body.evidenceEventSeq,
+          ...(body.confidence === undefined ? {} : { confidence: body.confidence }),
+          ...(body.ttlSeconds === undefined ? {} : { ttlSeconds: body.ttlSeconds }),
+          ...(body.burstThreshold === undefined ? {} : { burstThreshold: body.burstThreshold }),
+          ...(body.burstWindowSeconds === undefined ? {} : { burstWindowSeconds: body.burstWindowSeconds }),
+        })
+        return jsonResponse(written, 201)
+      }
+
       throw new EnterpriseError('INVALID_REQUEST', 'Unknown Enterprise Runtime API operation', false)
     } catch (error) {
       if (!(error instanceof EnterpriseError)) {
@@ -210,12 +323,17 @@ export class EnterpriseHttpGateway {
     const profilesReady = this.ctx.enterpriseProfiles.listPublic().length > 0
     const quota = this.ctx.get('enterpriseQuota')
     const redisReady = quota === undefined ? { ready: true } : await quota.readiness()
-    const allUp = mysqlReady.ready && catalogReady.ready && profilesReady && redisReady.ready
+    const sandbox = this.ctx.get('enterpriseSandbox')
+    const sandboxReady = sandbox === undefined ? { ready: true } : await sandbox.readiness()
+    const allUp = mysqlReady.ready && catalogReady.ready && profilesReady && redisReady.ready && sandboxReady.ready
     return jsonResponse({
       status: allUp ? 'UP' : 'DOWN',
       checks: {
         mysql: mysqlReady.ready ? 'UP' : 'DOWN',
         ...(quota === undefined ? {} : { redis: redisReady.ready ? 'UP' : 'DOWN' }),
+        ...(sandbox !== undefined && sandbox.publicSummary().enabled
+          ? { sandbox: sandboxReady.ready ? 'UP' : 'DOWN' }
+          : {}),
         catalog: catalogReady.ready ? 'UP' : 'DOWN',
         profiles: profilesReady ? 'UP' : 'DOWN',
       },
@@ -226,6 +344,7 @@ export class EnterpriseHttpGateway {
 
   private buildCapabilities(): CapabilitiesDto {
     const pub = this.ctx.enterpriseCatalog.generations.currentPublic()
+    const sandbox = this.ctx.get('enterpriseSandbox')
     return {
       runtimeProvider: 'dsh-enterprise',
       runtimeVersion: this.config.runtimeVersion,
@@ -233,6 +352,11 @@ export class EnterpriseHttpGateway {
       modelRoutes: pub.modelRoutes,
       mcpServers: pub.mcpServers,
       governance: this.ctx.enterpriseGovernance.publicSummary(this.ctx.get('enterpriseQuota') !== undefined),
+      ...(sandbox === undefined ? {} : { sandbox: sandbox.publicSummary() }),
+      context: {
+        spillStoreEnabled: this.config.spillStoreEnabled,
+        maxInlineTokens: this.config.maxInlineTokens,
+      },
     }
   }
 

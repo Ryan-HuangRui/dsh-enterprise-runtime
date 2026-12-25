@@ -10,6 +10,7 @@ import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SessionStore from '@deepseek-ai/dsh-session-store'
 import SkillRegistry from '@deepseek-ai/dsh-skill'
+import * as SpillPolicy from '@deepseek-ai/dsh-spill-policy'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
@@ -21,8 +22,11 @@ import {
   type EnterpriseDeployment,
   type NacosConfigClient,
 } from '@dsh-enterprise/catalog-nacos'
+import { RedisSpillStore } from '@dsh-enterprise/context-redis'
 import { JwtAuthProvider, ProfileRegistry } from '@dsh-enterprise/core'
 import { EnterpriseGovernanceService, RedisTenantQuota } from '@dsh-enterprise/governance'
+import { OpsMemoryService } from '@dsh-enterprise/ops-memory'
+import { DockerSandboxExecutor } from '@dsh-enterprise/sandbox-docker'
 import {
   EnterpriseMysql,
   MysqlEnterpriseStore,
@@ -60,10 +64,20 @@ export async function createEnterpriseRuntime(
   new JwtAuthProvider(ctx, deployment.runtime.auth)
   new ProfileRegistry(ctx)
 
+  let spillStore: RedisSpillStore | undefined
   if (deployment.runtime.redis !== undefined) {
     const quota = new RedisTenantQuota(ctx, deployment.runtime.redis)
     await quota.connectAndVerify()
+    spillStore = new RedisSpillStore(ctx, {
+      ...deployment.runtime.redis,
+      ttlSeconds: deployment.runtime.context.spillTtlSeconds,
+    })
+    await spillStore.connectAndVerify()
   }
+  const opsMemory = new OpsMemoryService(ctx, deployment.runtime.redis)
+  await opsMemory.connectAndVerify()
+  new DockerSandboxExecutor(ctx, deployment.runtime.sandbox, () => spillStore)
+
   const governance = new EnterpriseGovernanceService(ctx, deployment.runtime.governance)
   if (catalogClient instanceof EnterpriseDeploymentSource) {
     const offGovernance = catalogClient.onGovernanceUpdate((next) => {
@@ -90,6 +104,11 @@ export async function createEnterpriseRuntime(
   }), '@deepseek-ai/dsh-system-prompt')
   await activatePlugin(ctx.plugin(ToolRuntime), '@deepseek-ai/dsh-tools')
   await activatePlugin(ctx.plugin(NativeToolRegistry), '@deepseek-ai/dsh-tool-registry-native')
+  if (spillStore !== undefined) {
+    await activatePlugin(ctx.plugin(SpillPolicy, {
+      maxInlineTokens: deployment.runtime.context.maxInlineTokens,
+    }), '@deepseek-ai/dsh-spill-policy')
+  }
   await activatePlugin(ctx.plugin(SkillRegistry, {}), '@deepseek-ai/dsh-skill')
   await activatePlugin(ctx.plugin(AgentRegistry), '@deepseek-ai/dsh-agent')
   await activatePlugin(ctx.plugin(AgentLoop, {}), '@deepseek-ai/dsh-agent-loop')
@@ -97,6 +116,8 @@ export async function createEnterpriseRuntime(
   // 3. Execution coordinator & HTTP/SSE gateway
   const coordinator = new EnterpriseExecutionCoordinator(ctx, {
     maxActiveTurns: deployment.runtime.execution.maxActiveTurns,
+    maxArtifactReadBytes: deployment.runtime.context.maxArtifactReadBytes,
+    spillStore,
   })
   await activatePlugin(ctx.plugin(WebServer, {
     host: deployment.runtime.http.host,
@@ -109,6 +130,8 @@ export async function createEnterpriseRuntime(
     heartbeatIntervalMs: deployment.runtime.http.heartbeatIntervalMs,
     eventPageSize: deployment.runtime.http.eventPageSize,
     maxRequestBodyBytes: deployment.runtime.http.maxRequestBodyBytes,
+    maxInlineTokens: deployment.runtime.context.maxInlineTokens,
+    spillStoreEnabled: spillStore !== undefined,
   })
   const unmount = gateway.mount()
   ctx.effect(() => unmount, 'enterprise-runtime: unmount http gateway')

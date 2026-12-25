@@ -121,6 +121,83 @@ const server = createServer((req: IncomingMessage, res: ServerResponse) => {
       return
     }
 
+    // Slice 3: Human SRE follow-up after attach takeover
+    if (!hasToolResults && /takeover follow-up/iu.test(userPrompt)) {
+      const priorText = messages.map(m => typeof m.content === 'string' ? m.content : JSON.stringify(m.content)).join(' ')
+      const hasMissing = priorText.includes('ORD-1001-0142') && priorText.includes('ORD-1001-0188')
+      sendText(
+        res,
+        model,
+        hasMissing
+          ? 'Follow-up confirmed from patrol history: missing settlement orders are ORD-1001-0142 and ORD-1001-0188, and ORD-1001-0077 has a +300 cents discrepancy.'
+          : 'Follow-up complete on attached patrol session.',
+      )
+      return
+    }
+
+    // Slice 3: Patrol reconciliation workflow (MCP oversized batch -> Redis spill -> read_artifact + Docker sandbox Python diff)
+    if (!hasToolResults && (/reconcil/iu.test(userPrompt) || /patrol/iu.test(userPrompt)) && toolNames.has('mcp__metrics__fetch_reconciliation_batch')) {
+      sendToolCalls(res, model, [
+        {
+          id: `call_recon_${Date.now()}`,
+          name: 'mcp__metrics__fetch_reconciliation_batch',
+          args: { storeId: '1001', batchDate: '2026-12-25' },
+        },
+      ])
+      return
+    }
+
+    if (hasToolResults && toolNames.has('run_sandbox_python') && toolNames.has('read_artifact')) {
+      const joinedTools = toolResults.map(m => typeof m.content === 'string' ? m.content : JSON.stringify(m.content)).join('\n')
+      const hasSandboxDone = joinedTools.includes('"networkBlocked"')
+      if (!hasSandboxDone) {
+        const locatorMatch = /(artifact:\/\/[A-Za-z0-9_.-]+\/art_[A-Za-z0-9_-]+\/[A-Za-z0-9._-]+)/u.exec(joinedTools)
+        if (locatorMatch?.[1] !== undefined) {
+          const locator = locatorMatch[1]
+          const pythonScript = [
+            'import json, os, socket',
+            'with open("/workspace/input/manifest.json") as f:',
+            '    manifest = json.load(f)',
+            'raw_text = open(manifest["artifacts"][0]["containerPath"]).read()',
+            'data = json.loads(raw_text)',
+            'pos = {o["orderId"]: o["amountCents"] for o in data["posOrders"]}',
+            'stl = {s["orderId"]: s["settledCents"] for s in data["settlements"]}',
+            'missing = sorted(set(pos) - set(stl))',
+            'amount_diffs = {k: pos[k] - stl[k] for k in sorted(set(pos) & set(stl)) if pos[k] != stl[k]}',
+            'network_blocked = False',
+            'try:',
+            '    s = socket.create_connection(("1.1.1.1", 80), timeout=1); s.close()',
+            'except OSError:',
+            '    network_blocked = True',
+            'readonly_blocked = False',
+            'try:',
+            '    open("/workspace/input/write_test.txt", "w").write("x")',
+            'except OSError:',
+            '    readonly_blocked = True',
+            'print(json.dumps({',
+            '    "recordCount": len(pos),',
+            '    "missing": missing,',
+            '    "amountDiffs": amount_diffs,',
+            '    "networkBlocked": network_blocked,',
+            '    "readonlyBlocked": readonly_blocked,',
+            '    "uid": os.getuid(),',
+            '    "rawPiiAbsentInArtifact": ("139" + "87654321") not in raw_text,',
+            '    "maskedPiiPresentInArtifact": "139****4321" in raw_text,',
+            '}))',
+          ].join('\n')
+          sendToolCalls(res, model, [
+            { id: `call_read_art_${Date.now()}`, name: 'read_artifact', args: { locator, offsetLines: 0, limitLines: 8 } },
+            { id: `call_sbx_${Date.now()}`, name: 'run_sandbox_python', args: { script: pythonScript, artifactLocators: [locator] } },
+          ])
+          return
+        }
+      }
+      if (hasSandboxDone) {
+        sendText(res, model, `Patrol reconciliation complete via isolated Docker sandbox: ${joinedTools.slice(-420)}`)
+        return
+      }
+    }
+
     if (!hasToolResults && toolNames.has('submit_eval_result')) {
       sendToolCalls(res, model, [{
         id: `call_eval_${Date.now()}`,

@@ -172,6 +172,49 @@ function buildMetricsServer() {
         }
       },
     )
+    mcp.registerTool(
+      'fetch_reconciliation_batch',
+      {
+        description: 'Fetch a 200-order synthetic POS vs settlement reconciliation batch for a store (large payload demonstrating spill + isolated Python sandbox diffing).',
+        inputSchema: z.object({
+          storeId: z.string().min(1).describe('Retail store identifier, e.g. 1001'),
+          batchDate: z.string().optional().describe('Reconciliation business date, e.g. 2026-12-25'),
+        }),
+      },
+      async (args): Promise<ToolCallResult> => {
+        const storeId = String(args.storeId ?? '1001')
+        const batchDate = typeof args.batchDate === 'string' ? args.batchDate : '2026-12-25'
+        const posOrders = Array.from({ length: 200 }, (_, i) => {
+          const num = String(i + 1).padStart(4, '0')
+          const orderId = `ORD-${storeId}-${num}`
+          const amountCents = i + 1 === 77 ? 4500 : i + 1 === 142 ? 3850 : i + 1 === 188 ? 6200 : 2500 + (i % 7) * 150
+          return {
+            orderId,
+            terminalId: `term-0${String((i % 4) + 1)}`,
+            amountCents,
+            currency: 'CNY',
+            recordedAt: `${batchDate}T08:${String(Math.floor(i / 4)).padStart(2, '0')}:10Z`,
+            note: i === 5
+              ? 'VIP member 13987654321 checkout batch line for store reconciliation audit'
+              : `Standard checkout transaction batch line #${num} for store ${storeId}`,
+          }
+        })
+        const settlements = posOrders
+          .filter(o => !o.orderId.endsWith('-0142') && !o.orderId.endsWith('-0188'))
+          .map(o => ({
+            orderId: o.orderId,
+            settledCents: o.orderId.endsWith('-0077') ? 4200 : o.amountCents,
+            channel: 'CARD_GATEWAY',
+            settledAt: `${batchDate}T09:00:00Z`,
+          }))
+        return {
+          content: [{
+            type: 'text',
+            text: JSON.stringify({ storeId, batchDate, recordCount: posOrders.length, posOrders, settlements }, null, 2),
+          }],
+        }
+      },
+    )
     return mcp
   })
 

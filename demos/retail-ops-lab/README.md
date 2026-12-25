@@ -57,9 +57,14 @@ node --import tsx/esm demos/retail-ops-lab/scripts/verify-slice1.ts --verify-pol
 # 4) Slice 2 E2E (self-manages Runtime #1 -> SIGTERM restart -> Runtime #2 HITL approval recovery):
 ENT_LOCAL_QUOTA_RPM=10 ./demos/retail-ops-lab/scripts/publish-nacos.sh
 node --import tsx/esm demos/retail-ops-lab/scripts/verify-slice2.ts
+
+# 5) Slice 3 E2E (real Docker --network=none sandbox + Redis spill + Ops Memory break-glass + attach takeover):
+ENT_LOCAL_QUOTA_RPM=60 ./demos/retail-ops-lab/scripts/publish-nacos.sh
+./demos/retail-ops-lab/scripts/start-runtime.sh
+node --import tsx/esm demos/retail-ops-lab/scripts/verify-slice3.ts
 ```
 
-If port `8080` is already occupied on your machine, pass `ENT_LOCAL_HTTP_PORT=8090` and `ENT_LOCAL_RUNTIME_URL=http://127.0.0.1:8090` to `publish-nacos.sh`, `verify-slice1.ts`, and `verify-slice2.ts`.
+If port `8080` is already occupied on your machine, pass `ENT_LOCAL_HTTP_PORT=8090` and `ENT_LOCAL_RUNTIME_URL=http://127.0.0.1:8090` to `publish-nacos.sh` and the verification scripts.
 
 ## 4. Issue Local JWTs for Manual Testing
 

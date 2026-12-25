@@ -787,7 +787,7 @@ function mapSessionRow(row: EnterpriseSessionRow): EnterpriseSessionRecord {
     frozenSnapshot: parseJson(row.frozen_snapshot) as FrozenSessionSnapshot,
     snapshotHash: row.snapshot_hash,
     takenOverBy: row.taken_over_by ?? null,
-    takenOverAt: row.taken_over_at === null || row.taken_over_at === undefined ? null : toIso(row.taken_over_at),
+    takenOverAt: row.taken_over_at === null ? null : toIso(row.taken_over_at),
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
   }

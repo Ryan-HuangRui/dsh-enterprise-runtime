@@ -7,6 +7,7 @@ import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { FrozenMcpFederationBinding } from '@dsh-enterprise/catalog-nacos'
+import { createReadArtifactTool, type RedisSpillStore } from '@dsh-enterprise/context-redis'
 import {
   assertTenantAccess,
   EnterpriseError,
@@ -24,7 +25,9 @@ import {
   type TurnToolCallSummary,
   type TurnUsageSummary,
 } from '@dsh-enterprise/core'
-import { recordApprovalResolved } from '@dsh-enterprise/governance'
+import { recordApprovalResolved, recordPatrolBreakGlass, recordSessionAttached } from '@dsh-enterprise/governance'
+import type {} from '@dsh-enterprise/ops-memory'
+import { createRunSandboxPythonTool } from '@dsh-enterprise/sandbox-docker'
 
 /** Request payload for creating one tenant-owned enterprise session. */
 export interface CreateSessionInput {
@@ -60,6 +63,32 @@ export interface DecideApprovalOutcome {
   readonly approval: EnterpriseApprovalRecord
   readonly turn: TurnResult | null
   readonly status: 'COMPLETED' | 'FAILED' | 'CANCELLED' | 'RUNNING' | 'WAITING_APPROVAL'
+}
+
+/** Deterministic probe payload submitted by an automated patrol trigger (`POST /v1/patrols/run`). */
+export interface RunPatrolInput {
+  readonly storeId: string
+  readonly serviceName: string
+  readonly appVersion: string
+  readonly probe: {
+    readonly healthy: boolean
+    readonly errorCode?: string
+    readonly observedCount?: number
+    readonly prompt?: string
+  }
+  readonly modelSelection: ModelSelection
+  readonly mcpBindings?: readonly McpBindingSelection[]
+  readonly requestId: string
+}
+
+/** Outcome of a probe-first patrol evaluation (0 LLM tokens when healthy or suppressed). */
+export interface RunPatrolOutcome {
+  readonly action: 'SKIPPED_HEALTHY' | 'SUPPRESSED_KNOWN_NOISE' | 'ESCALATED_TO_AGENT'
+  readonly llmTokensUsed: number
+  readonly breakGlassReason: string | null
+  readonly memoryId: string | null
+  readonly sessionId: string | null
+  readonly turn: TurnResult | null
 }
 
 /** Live stream observer registered by an SSE connection. */
@@ -122,7 +151,11 @@ export class EnterpriseExecutionCoordinator extends Service {
 
   constructor(
     ctx: Context,
-    private readonly config: { readonly maxActiveTurns: number },
+    private readonly config: {
+      readonly maxActiveTurns: number
+      readonly maxArtifactReadBytes: number
+      readonly spillStore: RedisSpillStore | undefined
+    },
   ) {
     super(ctx, 'enterpriseCoordinator')
     this.installEventBridges()
@@ -218,6 +251,7 @@ export class EnterpriseExecutionCoordinator extends Service {
         reserved = true
 
         mounted = await this.mountAgent(record, tenant, 'create', modelBinding, mcpBinding)
+        await this.ctx.sessionPersistence.flush()
         const activeRecord = await this.ctx.enterpriseStore.activateSession(sessionId)
         mounted.record = activeRecord
         this.sessions.set(sessionId, mounted)
@@ -284,6 +318,166 @@ export class EnterpriseExecutionCoordinator extends Service {
     if (approval === undefined) throw new EnterpriseError('APPROVAL_NOT_FOUND', 'Approval ticket not found', false)
     assertTenantAccess(tenant, approval)
     return approval
+  }
+
+  /**
+   * Allow an authorized human SRE (`ops:takeover` or `ops:admin`) to attach to and take over
+   * an existing session (such as an automated `ops_patrol` service session) for interactive follow-up.
+   */
+  async attachSession(
+    actor: TenantContext,
+    sessionId: string,
+    reason: string,
+  ): Promise<EnterpriseSessionRecord> {
+    this.assertAccepting()
+    return await this.trackMutation(async () => {
+      const session = await this.getSession(actor, sessionId)
+      if (actor.principalType !== 'human') {
+        throw new EnterpriseError('FORBIDDEN_TAKEOVER', 'Only human principals may attach to take over a session', false)
+      }
+      const hasTakeoverRole = actor.roles.includes('ops:takeover') || actor.roles.includes('ops:admin')
+      if (!hasTakeoverRole) {
+        throw new EnterpriseError('FORBIDDEN_TAKEOVER', 'Caller lacks ops:takeover or ops:admin role', false)
+      }
+      if (session.status !== 'ACTIVE' || session.activeTurnId !== null) {
+        throw new EnterpriseError('SESSION_BUSY', 'Session must be ACTIVE with no running turn before attach takeover', true)
+      }
+
+      const live = await this.ensureSessionMounted(session, actor)
+      recordSessionAttached(live.handle.agent.session, {
+        previousOwner: session.takenOverBy ?? session.ownerSubject,
+        newOwner: actor.subject,
+        reason,
+      })
+      await this.ctx.sessionPersistence.flush()
+      const updated = await this.ctx.enterpriseStore.attachSession(sessionId, actor.subject)
+      live.record = updated
+      return updated
+    })
+  }
+
+  /**
+   * Execute a deterministic probe-first patrol cycle:
+   * - Healthy probes exit immediately with 0 LLM tokens and 0 session rows
+   * - Known active noise (unexpired TTL, unchanged appVersion, below burstThreshold) exits with 0 LLM tokens
+   * - Real anomalies or break-glass invalidations spawn an `ops_patrol` Agent session with sandbox & MCP tools
+   */
+  async runPatrol(actor: TenantContext, input: RunPatrolInput): Promise<RunPatrolOutcome> {
+    this.assertAccepting()
+    if (actor.principalType !== 'service' && !actor.roles.includes('ops:admin')) {
+      throw new EnterpriseError('FORBIDDEN_PRINCIPAL', 'Patrol triggers require a service principal', false)
+    }
+    const canPatrol = actor.roles.includes('patrol:run') || actor.roles.includes('ops:admin')
+    if (!canPatrol) {
+      throw new EnterpriseError('FORBIDDEN_PRINCIPAL', 'Caller lacks patrol:run or ops:admin role', false)
+    }
+
+    // Fast path 1: healthy store -> 0 LLM tokens
+    if (input.probe.healthy) {
+      return {
+        action: 'SKIPPED_HEALTHY',
+        llmTokensUsed: 0,
+        breakGlassReason: null,
+        memoryId: null,
+        sessionId: null,
+        turn: null,
+      }
+    }
+
+    const errorCode = input.probe.errorCode ?? 'ANOMALY_DETECTED'
+    const observedCount = input.probe.observedCount ?? 1
+    const opsMemory = this.ctx.get('enterpriseOpsMemory')
+    let breakGlassReason: string | null = null
+    let breakGlassMemoryId: string | null = null
+    let breakGlassDetail = ''
+
+    // Fast path 2: OpsMemory known-noise suppression with 3-way break-glass
+    if (opsMemory !== undefined) {
+      const evaluated = await opsMemory.evaluateNoiseSuppression({
+        tenantId: actor.tenantId,
+        workspaceId: actor.workspaceId,
+        serviceName: input.serviceName,
+        errorCode,
+        currentAppVersion: input.appVersion,
+        observedCount,
+      })
+      if (evaluated.kind === 'suppressed') {
+        return {
+          action: 'SUPPRESSED_KNOWN_NOISE',
+          llmTokensUsed: 0,
+          breakGlassReason: null,
+          memoryId: evaluated.memory.memoryId,
+          sessionId: null,
+          turn: null,
+        }
+      }
+      if (evaluated.kind === 'break_glass') {
+        breakGlassReason = evaluated.reason
+        breakGlassMemoryId = evaluated.memory.memoryId
+        breakGlassDetail = evaluated.detail
+      }
+    }
+
+    // Escalation path: spawn ops_patrol session and execute investigation turn
+    const session = await this.createSession(actor, {
+      profile: 'ops_patrol',
+      modelSelection: input.modelSelection,
+      ...(input.mcpBindings === undefined ? {} : { mcpBindings: input.mcpBindings }),
+      correlationContext: {
+        trigger: 'patrol',
+        storeId: input.storeId,
+        serviceName: input.serviceName,
+        appVersion: input.appVersion,
+        errorCode,
+        observedCount,
+        ...(breakGlassReason === null ? {} : { breakGlassReason }),
+      },
+    })
+
+    if (breakGlassReason !== null && breakGlassMemoryId !== null) {
+      const live = this.sessions.get(session.sessionId)
+      if (live !== undefined) {
+        recordPatrolBreakGlass(live.handle.agent.session, {
+          memoryId: breakGlassMemoryId,
+          serviceName: input.serviceName,
+          errorCode,
+          reason: breakGlassDetail,
+        })
+      }
+    }
+
+    const prompt = input.probe.prompt?.trim() || [
+      `Automated patrol escalation for store ${input.storeId} (service=${input.serviceName}, appVersion=${input.appVersion}).`,
+      `Detected errorCode=${errorCode} with observedCount=${String(observedCount)}.`,
+      ...(breakGlassReason === null ? [] : [`Break-glass reason: ${breakGlassReason} (${breakGlassDetail}).`]),
+      'Fetch relevant batch/reconciliation data via bound MCP tools, run deterministic analysis in the sandbox if spilled, and summarize root cause.',
+    ].join(' ')
+
+    const admitted = await this.submitTurn(actor, session.sessionId, {
+      requestId: input.requestId,
+      idempotencyKey: `patrol-${randomUUID()}`,
+      messageId: `msg-patrol-${randomUUID()}`,
+      content: prompt,
+    })
+    const outcome = await admitted.wait()
+    if (outcome.kind === 'waiting_approval') {
+      return {
+        action: 'ESCALATED_TO_AGENT',
+        llmTokensUsed: 0,
+        breakGlassReason,
+        memoryId: breakGlassMemoryId,
+        sessionId: session.sessionId,
+        turn: null,
+      }
+    }
+    return {
+      action: 'ESCALATED_TO_AGENT',
+      llmTokensUsed: outcome.result.evidence.usage.totalTokens,
+      breakGlassReason,
+      memoryId: breakGlassMemoryId,
+      sessionId: session.sessionId,
+      turn: outcome.result,
+    }
   }
 
   /**
@@ -618,6 +812,17 @@ export class EnterpriseExecutionCoordinator extends Service {
       }))
 
       const disposeMcp = mcpBinding.install(agentCtx)
+
+      if (this.config.spillStore !== undefined) {
+        disposers.push(agentCtx.tools.register(
+          createReadArtifactTool(this.config.spillStore, sessionId, this.config.maxArtifactReadBytes),
+        ))
+      }
+
+      const sandbox = this.ctx.get('enterpriseSandbox')
+      if (profile.sandbox.enabled && sandbox !== undefined && sandbox.publicSummary().enabled) {
+        disposers.push(agentCtx.tools.register(createRunSandboxPythonTool(sandbox, sessionId)))
+      }
 
       if (profile.output.mode === 'structured_tool') {
         const spec = profile.output
@@ -1048,9 +1253,14 @@ function parseToolArguments(raw: string): Readonly<Record<string, unknown>> {
 
 function extractAssistantText(data: unknown): string {
   if (typeof data !== 'object' || data === null) return ''
-  const record = data as { content?: unknown; stream?: unknown }
-  if (Array.isArray(record.content)) {
-    const joined = record.content
+  const record = data as { message?: { content?: unknown }; content?: unknown; stream?: unknown }
+  const blocks = Array.isArray(record.message?.content)
+    ? record.message.content
+    : Array.isArray(record.content)
+      ? record.content
+      : undefined
+  if (blocks !== undefined) {
+    const joined = blocks
       .filter((b): b is { type: 'text'; text: string } =>
         typeof b === 'object' && b !== null
         && (b as { type?: unknown }).type === 'text'

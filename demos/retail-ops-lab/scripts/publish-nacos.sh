@@ -79,6 +79,18 @@ runtime:
     url: "${REDIS_URL}"
     keyPrefix: "${REDIS_PREFIX}"
     connectTimeoutMs: 5000
+  sandbox:
+    enabled: ${ENT_LOCAL_SANDBOX_ENABLED:-true}
+    image: "${ENT_LOCAL_SANDBOX_IMAGE:-public.ecr.aws/docker/library/python:3.12-alpine3.20}"
+    memoryMb: 128
+    cpus: 0.5
+    pidsLimit: 64
+    timeoutMs: 15000
+    maxOutputBytes: 65536
+  context:
+    maxInlineTokens: ${ENT_LOCAL_MAX_INLINE_TOKENS:-600}
+    spillTtlSeconds: 7200
+    maxArtifactReadBytes: 32768
   governance:
     defaultRisk: READ
     rules:
