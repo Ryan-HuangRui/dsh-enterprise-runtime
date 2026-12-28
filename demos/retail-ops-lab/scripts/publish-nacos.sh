@@ -91,6 +91,12 @@ runtime:
     maxInlineTokens: ${ENT_LOCAL_MAX_INLINE_TOKENS:-600}
     spillTtlSeconds: 7200
     maxArtifactReadBytes: 32768
+  ha:
+    enabled: ${ENT_LOCAL_HA_ENABLED:-true}
+    leaseTtlMs: ${ENT_LOCAL_HA_LEASE_TTL_MS:-3000}
+    heartbeatIntervalMs: ${ENT_LOCAL_HA_HEARTBEAT_MS:-1000}
+    recoveryScanIntervalMs: ${ENT_LOCAL_HA_SCAN_MS:-1000}
+    maxRecoveryAttempts: ${ENT_LOCAL_HA_MAX_ATTEMPTS:-3}
   governance:
     defaultRisk: READ
     rules:
@@ -102,6 +108,10 @@ runtime:
         risk: NOTIFY
         requireApproval: true
         reason: "Operations alert broadcast requires human approval"
+      - match: "mcp__pos_ops__dispatch_ha_webhook"
+        risk: NOTIFY
+        requireApproval: false
+        reason: "Automated HA failover webhook guarded by ent_tool_idempotency ledger"
     guardrails:
       enforceStoreScope: true
       storeIdArgKeys:

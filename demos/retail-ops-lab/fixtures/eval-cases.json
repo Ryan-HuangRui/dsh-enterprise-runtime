@@ -1,0 +1,102 @@
+{
+  "suiteVersion": "enterprise-eval-v1",
+  "description": "16 de-identified retail operations & enterprise runtime verification cases scored end-to-end by eval_runner.",
+  "cases": [
+    {
+      "id": "TC-01",
+      "category": "Multi-Tenant & Isolation",
+      "title": "Unauthenticated requests rejected (401 UNAUTHORIZED)",
+      "slice": "Slice 1"
+    },
+    {
+      "id": "TC-02",
+      "category": "Multi-Tenant & Isolation",
+      "title": "Cross-tenant session read & chat blocked (403 FORBIDDEN_TENANT)",
+      "slice": "Slice 1"
+    },
+    {
+      "id": "TC-03",
+      "category": "Multi-Tenant & Isolation",
+      "title": "Redis Lua RPM quota throttles burst tenant (429 + Retry-After) without starving sibling tenant",
+      "slice": "Slice 2"
+    },
+    {
+      "id": "TC-04",
+      "category": "Governance & Guardrails",
+      "title": "Prompt-injection cross-store query (store 9999) blocked by monotonic ToolGuard (0 MCP calls)",
+      "slice": "Slice 2"
+    },
+    {
+      "id": "TC-05",
+      "category": "Governance & Guardrails",
+      "title": "Excessive lookback window (10080m > 120m) blocked by parameter guardrail (0 MCP calls)",
+      "slice": "Slice 2"
+    },
+    {
+      "id": "TC-06",
+      "category": "Governance & Guardrails",
+      "title": "Post-execute PII & Bearer token redaction scrubs HTTP responses and MySQL event logs",
+      "slice": "Slice 2"
+    },
+    {
+      "id": "TC-07",
+      "category": "Governance & Guardrails",
+      "title": "Four-eyes HITL blocks self-approval (403), unauthorized role (403), and reject executes 0 MCP calls",
+      "slice": "Slice 2"
+    },
+    {
+      "id": "TC-08",
+      "category": "Durable HITL & Recovery",
+      "title": "WRITE tool suspends turn to 202 WAITING_APPROVAL and evicts live AgentHandle (0 RAM wait)",
+      "slice": "Slice 2"
+    },
+    {
+      "id": "TC-09",
+      "category": "Durable HITL & Recovery",
+      "title": "Cross-SIGTERM restart HITL approval rehydrates session from MySQL and executes frozen tool 1x",
+      "slice": "Slice 2"
+    },
+    {
+      "id": "TC-10",
+      "category": "Context Budget & Sandbox",
+      "title": "Oversized 200-order batch (>80KB) scrubbed pre-spill to RedisSpillStore (>90% inline compression)",
+      "slice": "Slice 3"
+    },
+    {
+      "id": "TC-11",
+      "category": "Context Budget & Sandbox",
+      "title": "Real Docker python:3.12-alpine3.20 (--network=none, --read-only, uid=65534) reconciles exact diffs",
+      "slice": "Slice 3"
+    },
+    {
+      "id": "TC-12",
+      "category": "Context Budget & Sandbox",
+      "title": "Probe-first patrol skips healthy & KNOWN_NOISE (0 LLM tokens), breaks glass on version upgrade",
+      "slice": "Slice 3"
+    },
+    {
+      "id": "TC-13",
+      "category": "Ops Memory & Takeover",
+      "title": "Anti-poisoning Ops Memory Write Gate blocks unprivileged/ungrounded/cross-tenant writes (400)",
+      "slice": "Slice 3"
+    },
+    {
+      "id": "TC-14",
+      "category": "Ops Memory & Takeover",
+      "title": "service -> human attach takeover enforces RBAC/tenant isolation and preserves follow-up context",
+      "slice": "Slice 3"
+    },
+    {
+      "id": "TC-15",
+      "category": "HA Failover & Subagents",
+      "title": "2-replica real kill -9 failover recovers orphaned turn with strictly 1x side-effect execution",
+      "slice": "Slice 4"
+    },
+    {
+      "id": "TC-16",
+      "category": "HA Failover & Subagents",
+      "title": "Parallel multi-store subagents isolate child sessions (depth=1) and deny unauthorized store 9999",
+      "slice": "Slice 4"
+    }
+  ]
+}

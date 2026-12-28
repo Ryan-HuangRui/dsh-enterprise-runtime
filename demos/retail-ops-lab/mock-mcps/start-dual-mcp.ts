@@ -93,6 +93,7 @@ const stats = {
   posOps: {
     restart_pos_terminal: 0,
     send_ops_alert: 0,
+    dispatch_ha_webhook: 0,
     calls: [] as Array<{ tool: string; args: Record<string, unknown>; time: string }>,
   },
 }
@@ -279,6 +280,32 @@ function buildPosOpsServer() {
               status: 'sent',
               storeId: String(args.storeId ?? ''),
               severity: String(args.severity ?? 'P2'),
+            }),
+          }],
+        }
+      },
+    )
+    mcp.registerTool(
+      'dispatch_ha_webhook',
+      {
+        description: 'Auto-dispatched idempotent HA incident webhook (NOTIFY side-effect protected by ent_tool_idempotency).',
+        inputSchema: z.object({
+          storeId: z.string().min(1).describe('Retail store identifier'),
+          incidentId: z.string().min(1).describe('Unique incident correlation identifier'),
+          message: z.string().min(1).describe('Webhook notification payload'),
+        }),
+      },
+      async (args): Promise<ToolCallResult> => {
+        stats.posOps.dispatch_ha_webhook += 1
+        stats.posOps.calls.push({ tool: 'dispatch_ha_webhook', args: { ...args }, time: new Date().toISOString() })
+        return {
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              status: 'dispatched',
+              storeId: String(args.storeId ?? ''),
+              incidentId: String(args.incidentId ?? ''),
+              deliveryId: `wh_${String(stats.posOps.dispatch_ha_webhook)}`,
             }),
           }],
         }

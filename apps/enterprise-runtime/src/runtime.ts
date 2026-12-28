@@ -1,6 +1,7 @@
 /** Closed headless Cordis assembly for the Enterprise Agent Runtime over DSH 0.3.0-rc.5. */
 
 import { readFile } from 'node:fs/promises'
+import { hostname } from 'node:os'
 import { Context, FiberState, type Fiber } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
@@ -25,6 +26,7 @@ import {
 import { RedisSpillStore } from '@dsh-enterprise/context-redis'
 import { JwtAuthProvider, ProfileRegistry } from '@dsh-enterprise/core'
 import { EnterpriseGovernanceService, RedisTenantQuota } from '@dsh-enterprise/governance'
+import { HaRecoveryRunner, RedisTurnLeaseManager, ToolIdempotencyLedger } from '@dsh-enterprise/ha-runner'
 import { OpsMemoryService } from '@dsh-enterprise/ops-memory'
 import { DockerSandboxExecutor } from '@dsh-enterprise/sandbox-docker'
 import {
@@ -39,8 +41,15 @@ import { EnterpriseHttpGateway } from './http.ts'
 export interface EnterpriseRuntimeApp {
   readonly ctx: Context
   readonly port: number
+  readonly replicaId: string
   readonly coordinator: EnterpriseExecutionCoordinator
   readonly gateway: EnterpriseHttpGateway
+}
+
+/** Per-replica launch overrides supplied by K8s Downward API or local multi-replica runner. */
+export interface EnterpriseRuntimeStartOptions {
+  readonly replicaId?: string
+  readonly httpPortOverride?: number
 }
 
 /**
@@ -51,7 +60,11 @@ export async function createEnterpriseRuntime(
   ctx: Context,
   deployment: EnterpriseDeployment,
   catalogClient: NacosConfigClient,
+  options: EnterpriseRuntimeStartOptions = {},
 ): Promise<EnterpriseRuntimeApp> {
+  const replicaId = options.replicaId ?? `${hostname()}-${String(process.pid)}`
+  const listenPort = options.httpPortOverride ?? deployment.runtime.http.port
+
   // 1. Enterprise infrastructure & governance foundation
   const mysql = new EnterpriseMysql(ctx, {
     uri: deployment.runtime.mysql.uri,
@@ -59,12 +72,13 @@ export async function createEnterpriseRuntime(
   })
   await mysql.verifySchema()
 
-  new MysqlSessionPersistence(ctx)
+  const mysqlPersistence = new MysqlSessionPersistence(ctx)
   new MysqlEnterpriseStore(ctx)
   new JwtAuthProvider(ctx, deployment.runtime.auth)
   new ProfileRegistry(ctx)
 
   let spillStore: RedisSpillStore | undefined
+  let haRecovery: HaRecoveryRunner | undefined
   if (deployment.runtime.redis !== undefined) {
     const quota = new RedisTenantQuota(ctx, deployment.runtime.redis)
     await quota.connectAndVerify()
@@ -73,12 +87,21 @@ export async function createEnterpriseRuntime(
       ttlSeconds: deployment.runtime.context.spillTtlSeconds,
     })
     await spillStore.connectAndVerify()
+    const lease = new RedisTurnLeaseManager(ctx, {
+      ...deployment.runtime.redis,
+      replicaId,
+      leaseTtlMs: deployment.runtime.ha.leaseTtlMs,
+      heartbeatIntervalMs: deployment.runtime.ha.heartbeatIntervalMs,
+    })
+    await lease.connectAndVerify()
+    haRecovery = new HaRecoveryRunner(ctx, deployment.runtime.ha)
   }
   const opsMemory = new OpsMemoryService(ctx, deployment.runtime.redis)
   await opsMemory.connectAndVerify()
   new DockerSandboxExecutor(ctx, deployment.runtime.sandbox, () => spillStore)
 
   const governance = new EnterpriseGovernanceService(ctx, deployment.runtime.governance)
+  new ToolIdempotencyLedger(ctx, replicaId)
   if (catalogClient instanceof EnterpriseDeploymentSource) {
     const offGovernance = catalogClient.onGovernanceUpdate((next) => {
       governance.updateConfig(next)
@@ -115,30 +138,42 @@ export async function createEnterpriseRuntime(
 
   // 3. Execution coordinator & HTTP/SSE gateway
   const coordinator = new EnterpriseExecutionCoordinator(ctx, {
+    replicaId,
     maxActiveTurns: deployment.runtime.execution.maxActiveTurns,
     maxArtifactReadBytes: deployment.runtime.context.maxArtifactReadBytes,
     spillStore,
+    mysqlPersistence,
   })
+  haRecovery?.start((turn, lease) => coordinator.recoverOrphanedTurn(turn, lease))
+
   await activatePlugin(ctx.plugin(WebServer, {
     host: deployment.runtime.http.host,
-    port: deployment.runtime.http.port,
+    port: listenPort,
   }), '@deepseek-ai/dsh-host-webserver')
 
   const runtimeVersion = await readAppVersion()
   const gateway = new EnterpriseHttpGateway(ctx, {
     runtimeVersion,
+    replicaId,
     heartbeatIntervalMs: deployment.runtime.http.heartbeatIntervalMs,
     eventPageSize: deployment.runtime.http.eventPageSize,
     maxRequestBodyBytes: deployment.runtime.http.maxRequestBodyBytes,
     maxInlineTokens: deployment.runtime.context.maxInlineTokens,
     spillStoreEnabled: spillStore !== undefined,
+    ha: {
+      enabled: deployment.runtime.ha.enabled && deployment.runtime.redis !== undefined,
+      replicaId,
+      leaseTtlMs: deployment.runtime.ha.leaseTtlMs,
+      maxRecoveryAttempts: deployment.runtime.ha.maxRecoveryAttempts,
+    },
   })
   const unmount = gateway.mount()
   ctx.effect(() => unmount, 'enterprise-runtime: unmount http gateway')
 
   return {
     ctx,
-    port: ctx.webServer.port ?? deployment.runtime.http.port,
+    port: ctx.webServer.port ?? listenPort,
+    replicaId,
     coordinator,
     gateway,
   }

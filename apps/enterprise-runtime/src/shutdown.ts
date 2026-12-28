@@ -21,7 +21,14 @@ export async function drainAndDispose(
 ): Promise<void> {
   try {
     app.coordinator.beginDrain()
-    await withBudget(app.coordinator.waitForIdle(), drainWaitMs)
+    const recovery = app.ctx.get('enterpriseHaRecovery')
+    await withBudget(
+      Promise.all([
+        app.coordinator.waitForIdle(),
+        recovery === undefined ? Promise.resolve() : recovery.stop(),
+      ]),
+      drainWaitMs,
+    )
   } finally {
     await app.ctx.fiber.dispose()
   }

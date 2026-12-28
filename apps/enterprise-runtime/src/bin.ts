@@ -17,10 +17,13 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<void> 
   let sourceOwnedByContext = false
   try {
     const deployment = await source.load()
-    const app = await createEnterpriseRuntime(ctx, deployment, source)
+    const app = await createEnterpriseRuntime(ctx, deployment, source, {
+      replicaId: bootstrap.replicaId,
+      ...(bootstrap.httpPortOverride === undefined ? {} : { httpPortOverride: bootstrap.httpPortOverride }),
+    })
     sourceOwnedByContext = true
     installSigtermDrain(process, app)
-    ctx.logger.info(`dsh-enterprise-runtime ready on port ${String(app.port)}`)
+    ctx.logger.info(`dsh-enterprise-runtime ready on port ${String(app.port)} (replica=${bootstrap.replicaId})`)
   } catch (error: unknown) {
     ctx.logger.error(error instanceof Error ? error : new Error('Enterprise runtime startup failed'))
     if (!sourceOwnedByContext) await source.close().catch(() => undefined)

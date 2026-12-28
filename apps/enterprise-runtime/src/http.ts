@@ -11,17 +11,20 @@ import {
   type ApprovalStatus,
   type CapabilitiesDto,
   type OpsMemoryStatus,
+  type PublicHaSummary,
   type RuntimeEventDto,
 } from '@dsh-enterprise/core'
 
 /** Configuration for {@link EnterpriseHttpGateway}. */
 export interface EnterpriseHttpConfig {
   readonly runtimeVersion: string
+  readonly replicaId: string
   readonly heartbeatIntervalMs: number
   readonly eventPageSize: number
   readonly maxRequestBodyBytes: number
   readonly maxInlineTokens: number
   readonly spillStoreEnabled: boolean
+  readonly ha: PublicHaSummary
 }
 
 const nonEmpty = z.string().trim().min(1).max(128)
@@ -337,6 +340,7 @@ export class EnterpriseHttpGateway {
         catalog: catalogReady.ready ? 'UP' : 'DOWN',
         profiles: profilesReady ? 'UP' : 'DOWN',
       },
+      replicaId: this.config.replicaId,
       activeSessions: this.ctx.enterpriseCoordinator.activeSessionCount,
       ...(catalogReady.generation === undefined ? {} : { catalogGeneration: catalogReady.generation }),
     }, allUp ? 200 : 503)
@@ -357,6 +361,7 @@ export class EnterpriseHttpGateway {
         spillStoreEnabled: this.config.spillStoreEnabled,
         maxInlineTokens: this.config.maxInlineTokens,
       },
+      ha: this.config.ha,
     }
   }
 

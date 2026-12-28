@@ -8,6 +8,7 @@
  */
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { setTimeout as delay } from 'node:timers/promises'
 
 const PORT = Number(process.env.ENT_LAB_MOCK_LLM_PORT ?? '18088')
 const API_KEY = process.env.ENT_LOCAL_MODEL_API_KEY ?? 'ent-local-mock-model-key'
@@ -104,7 +105,12 @@ const server = createServer((req: IncomingMessage, res: ServerResponse) => {
 
     let lastUserIdx = -1
     for (let i = messages.length - 1; i >= 0; i -= 1) {
-      if (messages[i]?.role === 'user') { lastUserIdx = i; break }
+      if (messages[i]?.role === 'user') {
+        const text = JSON.stringify(messages[i]?.content ?? '')
+        if (text.includes('[model changed:')) continue
+        lastUserIdx = i
+        break
+      }
     }
     const userPrompt = JSON.stringify(messages[lastUserIdx]?.content ?? '')
     const turnMessages = messages.slice(lastUserIdx + 1)
@@ -118,6 +124,77 @@ const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     }
     if (userPrompt.includes('Human approval') && userPrompt.includes('REJECTED')) {
       sendText(res, model, 'Action was rejected by approver; no operations alert was dispatched.')
+      return
+    }
+
+    // Slice 4: HA kill -9 crash failover + idempotency cache-hit stress test
+    if (userPrompt.includes('HA_KILL9_TEST') && toolNames.has('mcp__pos_ops__dispatch_ha_webhook')) {
+      const isRecovery = userPrompt.includes('[HA crash recovery')
+      if (!hasToolResults) {
+        sendToolCalls(res, model, [{
+          id: isRecovery ? `call_ha_replay_${Date.now()}` : `call_ha_primary_${Date.now()}`,
+          name: 'mcp__pos_ops__dispatch_ha_webhook',
+          args: {
+            storeId: '1001',
+            incidentId: 'INC-HA-1001',
+            message: 'Store 1001 failover webhook',
+          },
+        }])
+        return
+      }
+      const joinedTools = toolResults.map(m => typeof m.content === 'string' ? m.content : JSON.stringify(m.content)).join(' | ')
+      if (!isRecovery) {
+        // Hold primary replica in-flight long enough for verify-slice4 to deliver real SIGKILL (kill -9)
+        // strictly after dispatch_ha_webhook commits to ent_tool_idempotency.
+        await delay(3_000)
+        if (!res.writableEnded && !res.destroyed) {
+          sendText(res, model, `HA webhook delivered on primary replica: ${joinedTools.slice(0, 180)}`)
+        }
+        return
+      }
+      sendText(res, model, `HA crash recovery completed idempotently without duplicate side effects: ${joinedTools.slice(0, 220)}`)
+      return
+    }
+
+    // Slice 4: Multi-store concurrent subagent fan-out
+    if (userPrompt.includes('MULTI_STORE_FANOUT') && toolNames.has('investigate_stores_parallel')) {
+      if (!hasToolResults) {
+        sendToolCalls(res, model, [{
+          id: `call_fanout_${Date.now()}`,
+          name: 'investigate_stores_parallel',
+          args: {
+            storeIds: ['1001', '1002', '9999'],
+            question: 'Inspect store POS logs and checkout metrics health',
+            maxConcurrency: 3,
+          },
+        }])
+        return
+      }
+      const joinedTools = toolResults.map(m => typeof m.content === 'string' ? m.content : JSON.stringify(m.content)).join(' | ')
+      sendText(res, model, `Multi-store parallel investigation complete: ${joinedTools.slice(0, 420)}`)
+      return
+    }
+
+    // Slice 4: Self-evaluating benchmark grader via eval_runner Profile
+    if (!hasToolResults && toolNames.has('submit_eval_result') && userPrompt.includes('BENCHMARK_GRADE_CASE:')) {
+      const passed = userPrompt.includes('"passed":true') || userPrompt.includes('\\"passed\\":true')
+      const caseMatch = /BENCHMARK_GRADE_CASE:([A-Z0-9-]+)/u.exec(userPrompt)
+      const caseId = caseMatch?.[1] ?? 'TC-UNKNOWN'
+      const latencyMatch = /latencyMs[\\":\s]+(\d+)/u.exec(userPrompt)
+      const latencyMs = latencyMatch?.[1] === undefined ? 0 : Number(latencyMatch[1])
+      sendToolCalls(res, model, [{
+        id: `call_bench_eval_${Date.now()}`,
+        name: 'submit_eval_result',
+        args: {
+          verdict: passed ? 'pass' : 'fail',
+          confidence: 0.99,
+          summary: passed
+            ? `Benchmark case ${caseId} passed all runtime verification assertions.`
+            : `Benchmark case ${caseId} failed one or more assertions.`,
+          evidence: [`caseId=${caseId}`, `passed=${String(passed)}`, `latencyMs=${String(latencyMs)}`],
+          metrics: { pass: passed ? 1 : 0, latencyMs },
+        },
+      }])
       return
     }
 
@@ -278,6 +355,11 @@ const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     }
 
     // Echo sanitized tool results verbatim to verify zero PII/token leaks after post-execute redaction.
+    const storeMention = /\b(1002)\b/u.test(userPrompt) ? '1002' : '1001'
+    if (storeMention === '1002') {
+      sendText(res, model, `RCA complete: Store 1002 checkout pipeline healthy (checkoutP99Ms=185ms, errorRatePct=0.05%). Evidence: ${joinedToolOutput.slice(0, 260)}`)
+      return
+    }
     sendText(res, model, `RCA complete: Store 1001 experienced POS_SYNC_TIMEOUT (checkoutP99Ms=1420ms, errorRatePct=2.4%). Evidence: ${joinedToolOutput.slice(0, 260)}`)
   })()
 })

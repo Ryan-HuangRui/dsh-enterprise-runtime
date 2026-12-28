@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { AgentHandle } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
-import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, type SessionEvent, type SessionOrigin } from '@deepseek-ai/dsh-session'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { FrozenMcpFederationBinding } from '@dsh-enterprise/catalog-nacos'
 import { createReadArtifactTool, type RedisSpillStore } from '@dsh-enterprise/context-redis'
@@ -25,9 +25,17 @@ import {
   type TurnToolCallSummary,
   type TurnUsageSummary,
 } from '@dsh-enterprise/core'
-import { recordApprovalResolved, recordPatrolBreakGlass, recordSessionAttached } from '@dsh-enterprise/governance'
+import {
+  recordApprovalResolved,
+  recordHaTurnRecovered,
+  recordPatrolBreakGlass,
+  recordPolicyDenied,
+  recordSessionAttached,
+} from '@dsh-enterprise/governance'
+import type { ActiveTurnLease } from '@dsh-enterprise/ha-runner'
 import type {} from '@dsh-enterprise/ops-memory'
 import { createRunSandboxPythonTool } from '@dsh-enterprise/sandbox-docker'
+import type { MysqlSessionPersistence } from '@dsh-enterprise/store-mysql'
 
 /** Request payload for creating one tenant-owned enterprise session. */
 export interface CreateSessionInput {
@@ -114,6 +122,7 @@ interface ActiveTurnTracker {
   readonly toolCalls: TurnToolCallSummary[]
   readonly toolCallMeta: Map<string, { readonly name: string; readonly args: Readonly<Record<string, unknown>> }>
   readonly releaseQuota: () => Promise<void>
+  readonly lease: ActiveTurnLease | undefined
   pendingApproval: EnterpriseApprovalRecord | null
   finalMessage: string
   usage: TurnUsageSummary
@@ -140,6 +149,7 @@ export class EnterpriseExecutionCoordinator extends Service {
     'enterpriseMcp',
     'enterpriseStore',
     'enterpriseGovernance',
+    'enterpriseIdempotency',
   ]
 
   private readonly sessions = new Map<string, LiveSessionState>()
@@ -152,9 +162,11 @@ export class EnterpriseExecutionCoordinator extends Service {
   constructor(
     ctx: Context,
     private readonly config: {
+      readonly replicaId: string
       readonly maxActiveTurns: number
       readonly maxArtifactReadBytes: number
       readonly spillStore: RedisSpillStore | undefined
+      readonly mysqlPersistence: MysqlSessionPersistence
     },
   ) {
     super(ctx, 'enterpriseCoordinator')
@@ -497,6 +509,8 @@ export class EnterpriseExecutionCoordinator extends Service {
 
     const releaseQuota = await this.acquireTenantQuota(tenant.tenantId, `slot_${randomUUID()}`)
     let quotaHandedOff = false
+    let lease: ActiveTurnLease | undefined
+    let leaseHandedOff = false
     try {
       const admitted = await this.ctx.enterpriseStore.admitTurn({
         sessionId: session.sessionId,
@@ -534,16 +548,25 @@ export class EnterpriseExecutionCoordinator extends Service {
         }
       }
 
+      const leaseManager = this.ctx.get('enterpriseLease')
+      if (leaseManager !== undefined) {
+        lease = await leaseManager.tryAcquire(admitted.turn.turnId)
+        if (lease === undefined) {
+          throw new EnterpriseError('SESSION_BUSY', 'Unable to acquire distributed turn lease', true)
+        }
+      }
+
       const live = await this.ensureSessionMounted(session, tenant)
-      const tracker = this.createTurnTracker(admitted.turn.turnId, sessionId, input.requestId, releaseQuota)
+      const tracker = this.createTurnTracker(admitted.turn.turnId, sessionId, input.requestId, releaseQuota, lease)
       quotaHandedOff = true
+      leaseHandedOff = true
       this.activeTurns.set(admitted.turn.turnId, tracker)
       live.currentTurnId = admitted.turn.turnId
       live.structuredOutput = null
 
       const startSeq = Number(live.handle.agent.session.seq)
       tracker.eventStartSeq = startSeq
-      await this.ctx.enterpriseStore.markTurnRunning(admitted.turn.turnId, startSeq)
+      await this.ctx.enterpriseStore.markTurnRunning(admitted.turn.turnId, startSeq, this.config.replicaId)
 
       this.emitToListeners(sessionId, {
         sessionId,
@@ -560,11 +583,17 @@ export class EnterpriseExecutionCoordinator extends Service {
       }))
 
       return {
-        turn: { ...admitted.turn, status: 'RUNNING', startedAt: tracker.startedAt },
+        turn: {
+          ...admitted.turn,
+          status: 'RUNNING',
+          startedAt: tracker.startedAt,
+          ownerReplicaId: this.config.replicaId,
+        },
         replayed: false,
         wait: () => tracker.completion,
       }
     } catch (error) {
+      if (!leaseHandedOff && lease !== undefined) await lease.release().catch(() => undefined)
       if (!quotaHandedOff) await releaseQuota()
       throw error
     }
@@ -598,20 +627,39 @@ export class EnterpriseExecutionCoordinator extends Service {
       }
 
       const decisionReason = input.reason?.trim() || (input.decision === 'approve' ? 'Approved by operator' : 'Rejected by operator')
-      let currentApproval = await this.ctx.enterpriseStore.resolveApproval({
-        approvalId,
-        decision: input.decision,
-        decidedBy: approver.subject,
-        decisionReason,
-      })
+      const leaseManager = this.ctx.get('enterpriseLease')
+      let lease: ActiveTurnLease | undefined
+      let leaseHandedOff = false
+      if (leaseManager !== undefined) {
+        lease = await leaseManager.tryAcquire(turn.turnId)
+        if (lease === undefined) {
+          throw new EnterpriseError('SESSION_BUSY', 'Turn is currently leased by another replica', true)
+        }
+      }
+
+      let currentApproval: EnterpriseApprovalRecord
+      try {
+        currentApproval = await this.ctx.enterpriseStore.resolveApproval({
+          approvalId,
+          decision: input.decision,
+          decidedBy: approver.subject,
+          decisionReason,
+        })
+      } catch (error) {
+        if (lease !== undefined) await lease.release().catch(() => undefined)
+        throw error
+      }
 
       const releaseQuota = await this.acquireTenantQuota(approver.tenantId, `apr_${approvalId}`)
       let quotaHandedOff = false
       try {
         const live = await this.ensureSessionMounted(session, approver)
-        const tracker = this.createTurnTracker(turn.turnId, session.sessionId, turn.requestId, releaseQuota)
+        const tracker = this.createTurnTracker(turn.turnId, session.sessionId, turn.requestId, releaseQuota, lease)
         quotaHandedOff = true
-        tracker.eventStartSeq = turn.eventStartSequence ?? Number(live.handle.agent.session.seq)
+        leaseHandedOff = true
+        const startSeq = turn.eventStartSequence ?? Number(live.handle.agent.session.seq)
+        tracker.eventStartSeq = startSeq
+        await this.ctx.enterpriseStore.markTurnRunning(turn.turnId, startSeq, this.config.replicaId)
         this.activeTurns.set(turn.turnId, tracker)
         live.currentTurnId = turn.turnId
         live.structuredOutput = null
@@ -720,10 +768,100 @@ export class EnterpriseExecutionCoordinator extends Service {
           status: waited.result.status,
         }
       } catch (error) {
+        if (!leaseHandedOff && lease !== undefined) await lease.release().catch(() => undefined)
         if (!quotaHandedOff) await releaseQuota()
         throw error
       }
     })
+  }
+
+  /**
+   * Take over and complete an orphaned `RUNNING` turn whose previous owning replica crashed (`kill -9`).
+   * The caller (`HaRecoveryRunner`) MUST already hold `lease`; this method owns releasing `lease` on every exit path.
+   */
+  async recoverOrphanedTurn(turn: EnterpriseTurnRecord, lease: ActiveTurnLease): Promise<void> {
+    if (this.state.draining || this.activeTurns.has(turn.turnId)) {
+      await lease.release().catch(() => undefined)
+      return
+    }
+    const latest = await this.ctx.enterpriseStore.getTurn(turn.turnId)
+    if (latest?.status !== 'RUNNING') {
+      await lease.release().catch(() => undefined)
+      return
+    }
+    const session = await this.ctx.enterpriseStore.getSession(latest.sessionId)
+    if (session === undefined) {
+      await lease.release().catch(() => undefined)
+      return
+    }
+
+    let releaseQuota: (() => Promise<void>) | undefined
+    let quotaHandedOff = false
+    let leaseHandedOff = false
+    try {
+      releaseQuota = await this.acquireTenantQuota(session.tenantId, `ha_${turn.turnId}_${randomUUID()}`)
+      const previousOwner = latest.ownerReplicaId
+      const recoveredTurn = await this.ctx.enterpriseStore.markTurnRecovered(turn.turnId, this.config.replicaId)
+      await this.config.mysqlPersistence.reclaimStaleWriter(session.sessionId)
+
+      const storeFromContext = typeof session.correlationContext?.['storeId'] === 'string'
+        ? session.correlationContext['storeId']
+        : undefined
+      const recoveryTenant: TenantContext = Object.freeze({
+        tenantId: session.tenantId,
+        workspaceId: session.workspaceId,
+        subject: session.takenOverBy ?? session.ownerSubject,
+        principalType: session.principalType,
+        roles: ['ops:read', 'patrol:run'],
+        scopes: storeFromContext === undefined ? ['store:*'] : [`store:${storeFromContext}`],
+      })
+
+      const live = await this.ensureSessionMounted(session, recoveryTenant)
+      recordHaTurnRecovered(live.handle.agent.session, {
+        turnId: turn.turnId,
+        previousOwnerReplica: previousOwner,
+        recoveredByReplica: this.config.replicaId,
+        recoveryAttempt: recoveredTurn.recoveryAttempts,
+      })
+
+      const tracker = this.createTurnTracker(
+        turn.turnId,
+        session.sessionId,
+        latest.requestId,
+        releaseQuota,
+        lease,
+      )
+      quotaHandedOff = true
+      leaseHandedOff = true
+      tracker.eventStartSeq = latest.eventStartSequence ?? Number(live.handle.agent.session.seq)
+      this.activeTurns.set(turn.turnId, tracker)
+      live.currentTurnId = turn.turnId
+      live.structuredOutput = null
+
+      const originalPrompt = typeof latest.inputPayload['content'] === 'string'
+        ? latest.inputPayload['content']
+        : ''
+      const recoveryPrompt = [
+        `[HA crash recovery by replica ${this.config.replicaId}, attempt ${String(recoveredTurn.recoveryAttempts)}]`,
+        'The previous runtime replica crashed before completing this turn.',
+        'Continue and complete the original request below. Side-effect tools already executed in this turn are guarded by the runtime idempotency ledger and replay cached results safely.',
+        `Original request: ${originalPrompt}`,
+      ].join('\n')
+
+      this.ctx.logger.info(
+        `enterprise-ha: replica "${this.config.replicaId}" recovering turn ${turn.turnId} (session=${session.sessionId}, prevOwner=${previousOwner ?? 'unknown'}, attempt=${String(recoveredTurn.recoveryAttempts)})`,
+      )
+
+      void this.driveTurn(live, tracker, createUserMessage({
+        content: [{ type: 'text', text: recoveryPrompt }],
+        source: { kind: 'user' },
+      }))
+      await tracker.completion
+    } catch (error) {
+      if (!leaseHandedOff) await lease.release().catch(() => undefined)
+      if (!quotaHandedOff && releaseQuota !== undefined) await releaseQuota().catch(() => undefined)
+      throw error
+    }
   }
 
   /** Request cooperative cancellation for an active turn owned by the caller's tenant. */
@@ -793,6 +931,11 @@ export class EnterpriseExecutionCoordinator extends Service {
     mode: 'create' | 'resume',
     modelBinding: ReturnType<Context['enterpriseModelResolver']['resolve']>,
     mcpBinding: FrozenMcpFederationBinding,
+    sessionMeta?: {
+      readonly parentSession: string
+      readonly origin: SessionOrigin
+      readonly delegationDepth: number
+    },
   ): Promise<LiveSessionState> {
     const profile = this.ctx.enterpriseProfiles.require(record.profileId)
     const sessionId = record.sessionId
@@ -822,6 +965,15 @@ export class EnterpriseExecutionCoordinator extends Service {
       const sandbox = this.ctx.get('enterpriseSandbox')
       if (profile.sandbox.enabled && sandbox !== undefined && sandbox.publicSummary().enabled) {
         disposers.push(agentCtx.tools.register(createRunSandboxPythonTool(sandbox, sessionId)))
+      }
+
+      if ((record.profileId === 'ops_rca' || record.profileId === 'ops_patrol') && (sessionMeta?.delegationDepth ?? 0) === 0) {
+        disposers.push(agentCtx.tools.register(this.createInvestigateStoresParallelTool(
+          record,
+          () => stateBox.state?.activeTenant ?? tenant,
+          () => stateBox.state?.currentTurnId ?? null,
+          () => agent.session,
+        )))
       }
 
       if (profile.output.mode === 'structured_tool') {
@@ -893,6 +1045,14 @@ export class EnterpriseExecutionCoordinator extends Service {
         },
       }))
 
+      // Install Slice 4 side-effect tool idempotency ledger on `tools/execute`.
+      disposers.push(this.ctx.enterpriseIdempotency.installOnAgent(agentCtx, {
+        sessionId,
+        getTenant: () => stateBox.state?.activeTenant ?? tenant,
+        getTurnId: () => stateBox.state?.currentTurnId ?? null,
+        getSession: () => agent.session,
+      }))
+
       // Enforce declarative per-turn step limit without modifying DSH agent-loop.
       disposers.push(agentCtx.on('agent/pre-step', async (payload, next) => {
         if (payload.step > profile.limits.maxStepsPerTurn) {
@@ -908,7 +1068,19 @@ export class EnterpriseExecutionCoordinator extends Service {
     }
 
     const agentHandle = mode === 'create'
-      ? await this.ctx.agents.create({ sessionId: SessionId(sessionId), setup })
+      ? await this.ctx.agents.create({
+        sessionId: SessionId(sessionId),
+        ...(sessionMeta === undefined
+          ? {}
+          : {
+            meta: {
+              parentSession: SessionId(sessionMeta.parentSession),
+              origin: sessionMeta.origin,
+              delegationDepth: sessionMeta.delegationDepth,
+            },
+          }),
+        setup,
+      })
       : await this.ctx.agents.resume({ resumeSessionId: SessionId(sessionId), setup })
 
     const agentCtx = stateBox.agentCtx
@@ -930,11 +1102,244 @@ export class EnterpriseExecutionCoordinator extends Service {
     return live
   }
 
+  private createInvestigateStoresParallelTool(
+    parentRecord: EnterpriseSessionRecord,
+    getActiveTenant: () => TenantContext,
+    getTurnId: () => string | null,
+    getSession: () => AgentHandle['agent']['session'],
+  ): ToolDefinition {
+    return {
+      name: 'investigate_stores_parallel',
+      description:
+        'Spawn isolated child subagent sessions (delegationDepth=1) in parallel to investigate multiple retail stores. Each child receives strictly narrowed store:<id> scopes; unauthorized stores fail with policy_denied without impacting sibling stores.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['storeIds', 'question'],
+        properties: {
+          storeIds: {
+            type: 'array',
+            items: { type: 'string', minLength: 1 },
+            minItems: 1,
+            maxItems: 8,
+            description: 'Store IDs to investigate in parallel.',
+          },
+          question: {
+            type: 'string',
+            minLength: 1,
+            description: 'Investigation task delegated to each authorized store subagent.',
+          },
+          maxConcurrency: {
+            type: 'integer',
+            minimum: 1,
+            maximum: 4,
+            description: 'Maximum concurrent child subagents (default 3).',
+          },
+        },
+      },
+      output: {
+        schema: {},
+        render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+      },
+      execute: async (rawArgs) => {
+        const input = rawArgs as { storeIds?: unknown; question?: unknown; maxConcurrency?: unknown }
+        if (!Array.isArray(input.storeIds) || input.storeIds.length === 0) {
+          throw new EnterpriseError('INVALID_REQUEST', 'storeIds must be a non-empty array of strings', false)
+        }
+        const uniqueStores = [...new Set(
+          input.storeIds
+            .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+            .map(item => item.trim()),
+        )].slice(0, 8)
+        if (uniqueStores.length === 0) {
+          throw new EnterpriseError('INVALID_REQUEST', 'storeIds must contain at least one non-empty store id', false)
+        }
+        const question = typeof input.question === 'string' ? input.question.trim() : ''
+        if (question.length === 0) {
+          throw new EnterpriseError('INVALID_REQUEST', 'question must be a non-empty string', false)
+        }
+        const maxConcurrency = typeof input.maxConcurrency === 'number' && Number.isInteger(input.maxConcurrency)
+          ? Math.max(1, Math.min(4, input.maxConcurrency))
+          : 3
+
+        const activeTenant = getActiveTenant()
+        const isAdmin = activeTenant.roles.includes('ops:admin')
+        const hasWildcard = activeTenant.scopes.includes('store:*')
+
+        const settled = await runBoundedSettled(uniqueStores, maxConcurrency, async (storeId) => {
+          const authorized = isAdmin || hasWildcard || activeTenant.scopes.includes(`store:${storeId}`)
+          if (!authorized) {
+            const reason = `Caller is not authorized for storeId "${storeId}"`
+            try {
+              recordPolicyDenied(getSession(), {
+                turnId: getTurnId(),
+                toolCallId: `subagent:${storeId}`,
+                toolName: 'investigate_stores_parallel',
+                riskLevel: 'READ',
+                rule: 'store_scope_violation',
+                reason,
+                subject: activeTenant.subject,
+                tenantId: activeTenant.tenantId,
+              })
+            } catch {
+              // Audit record error cannot relax store-scope enforcement.
+            }
+            return {
+              storeId,
+              childSessionId: null,
+              status: 'policy_denied' as const,
+              summary: null,
+              error: `POLICY_DENIED (store_scope_violation): ${reason}`,
+            }
+          }
+          return await this.runChildStoreInvestigation(parentRecord, activeTenant, storeId, question)
+        })
+
+        const results = settled.map((item, idx) => {
+          if (item.status === 'fulfilled') return item.value
+          return {
+            storeId: uniqueStores[idx] ?? 'unknown',
+            childSessionId: null,
+            status: 'failed' as const,
+            summary: null,
+            error: item.reason instanceof Error ? item.reason.message : String(item.reason),
+          }
+        })
+
+        return {
+          parentSessionId: parentRecord.sessionId,
+          totalStores: uniqueStores.length,
+          succeeded: results.filter(r => r.status === 'completed').length,
+          denied: results.filter(r => r.status === 'policy_denied').length,
+          failed: results.filter(r => r.status === 'failed').length,
+          results,
+        }
+      },
+      presentCall: () => ({ card: 'generic', title: 'investigate_stores_parallel', kind: 'other' }),
+    }
+  }
+
+  private async runChildStoreInvestigation(
+    parentRecord: EnterpriseSessionRecord,
+    parentTenant: TenantContext,
+    storeId: string,
+    question: string,
+  ): Promise<{
+    readonly storeId: string
+    readonly childSessionId: string
+    readonly status: 'completed' | 'failed'
+    readonly summary: string | null
+    readonly error: string | null
+  }> {
+    const childTenant: TenantContext = Object.freeze({
+      tenantId: parentTenant.tenantId,
+      workspaceId: parentTenant.workspaceId,
+      subject: parentTenant.subject,
+      principalType: parentTenant.principalType,
+      roles: ['ops:read'],
+      scopes: [`store:${storeId}`],
+    })
+
+    const modelSelection: ModelSelection = {
+      routeRef: parentRecord.frozenSnapshot.model.routeRef,
+      configVersion: parentRecord.frozenSnapshot.model.configVersion,
+      model: parentRecord.frozenSnapshot.model.model,
+      ...(parentRecord.frozenSnapshot.model.reasoningEffort === undefined
+        ? {}
+        : { reasoningEffort: parentRecord.frozenSnapshot.model.reasoningEffort }),
+    }
+    const mcpSelections: McpBindingSelection[] = parentRecord.frozenSnapshot.mcpServers.map(s => ({
+      serverRef: s.serverRef,
+      configVersion: s.configVersion,
+    }))
+    const modelBinding = this.ctx.enterpriseModelResolver.resolve(modelSelection)
+    const mcpBinding = await this.ctx.enterpriseMcp.freeze(mcpSelections)
+
+    const childSessionId = `ses_${randomUUID()}`
+    let reserved = false
+    let mounted: LiveSessionState | undefined
+    try {
+      const childRecord = await this.ctx.enterpriseStore.reserveSession({
+        sessionId: childSessionId,
+        tenantId: childTenant.tenantId,
+        workspaceId: childTenant.workspaceId,
+        ownerSubject: childTenant.subject,
+        principalType: childTenant.principalType,
+        profileId: parentRecord.profileId,
+        profileVersion: parentRecord.profileVersion,
+        parentSession: parentRecord.sessionId,
+        origin: 'subagent',
+        delegationDepth: 1,
+        correlationContext: {
+          parentSessionId: parentRecord.sessionId,
+          storeId,
+          delegationOrigin: 'subagent',
+        },
+        frozenSnapshot: parentRecord.frozenSnapshot,
+      })
+      reserved = true
+
+      mounted = await this.mountAgent(childRecord, childTenant, 'create', modelBinding, mcpBinding, {
+        parentSession: parentRecord.sessionId,
+        origin: 'subagent',
+        delegationDepth: 1,
+      })
+      await this.ctx.sessionPersistence.flush()
+      const activeChild = await this.ctx.enterpriseStore.activateSession(childSessionId)
+      mounted.record = activeChild
+      this.sessions.set(childSessionId, mounted)
+
+      const admitted = await this.submitTurn(childTenant, childSessionId, {
+        requestId: `sub_${randomUUID()}`,
+        idempotencyKey: `sub-${parentRecord.sessionId}-${storeId}-${randomUUID()}`,
+        messageId: `msg-sub-${randomUUID()}`,
+        content: `[Subagent investigation for store ${storeId}] ${question}`,
+      })
+      const outcome = await admitted.wait()
+      if (outcome.kind === 'waiting_approval') {
+        return {
+          storeId,
+          childSessionId,
+          status: 'failed',
+          summary: null,
+          error: `Subagent attempted gated action requiring approval (${outcome.approval.approvalId})`,
+        }
+      }
+      if (outcome.result.status !== 'COMPLETED') {
+        return {
+          storeId,
+          childSessionId,
+          status: 'failed',
+          summary: outcome.result.output.finalMessage || null,
+          error: outcome.result.error?.message ?? `Subagent exited with status ${outcome.result.status}`,
+        }
+      }
+      return {
+        storeId,
+        childSessionId,
+        status: 'completed',
+        summary: outcome.result.output.finalMessage,
+        error: null,
+      }
+    } catch (error) {
+      if (mounted === undefined) {
+        await mcpBinding.close().catch(() => undefined)
+      }
+      if (reserved) {
+        await this.ctx.enterpriseStore.closeSession(childSessionId).catch(() => undefined)
+      }
+      throw error
+    } finally {
+      await this.evictLiveSession(childSessionId)
+    }
+  }
+
   private createTurnTracker(
     turnId: string,
     sessionId: string,
     requestId: string,
     releaseQuota: () => Promise<void>,
+    lease: ActiveTurnLease | undefined,
   ): ActiveTurnTracker {
     const deferred = Promise.withResolvers<TurnWaitOutcome>()
     return {
@@ -947,6 +1352,7 @@ export class EnterpriseExecutionCoordinator extends Service {
       toolCalls: [],
       toolCallMeta: new Map(),
       releaseQuota,
+      lease,
       pendingApproval: null,
       finalMessage: '',
       usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
@@ -1075,6 +1481,7 @@ export class EnterpriseExecutionCoordinator extends Service {
     } finally {
       live.currentTurnId = null
       this.activeTurns.delete(tracker.turnId)
+      await tracker.lease?.release().catch(() => undefined)
       await tracker.releaseQuota().catch(() => undefined)
       this.notifyIdleWaiters()
     }
@@ -1346,6 +1753,31 @@ function buildFailedResult(
     startedAt,
     completedAt: new Date().toISOString(),
   }
+}
+
+async function runBoundedSettled<T, R>(
+  items: readonly T[],
+  maxConcurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<PromiseSettledResult<R>[]> {
+  const results = new Array<PromiseSettledResult<R>>(items.length)
+  let nextIndex = 0
+  const runners = Array.from({ length: Math.min(maxConcurrency, items.length) }, async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex
+      nextIndex += 1
+      const item = items[idx]
+      if (item === undefined) continue
+      try {
+        const value = await worker(item, idx)
+        results[idx] = { status: 'fulfilled', value }
+      } catch (reason: unknown) {
+        results[idx] = { status: 'rejected', reason }
+      }
+    }
+  })
+  await Promise.all(runners)
+  return results
 }
 
 async function waitWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | undefined> {

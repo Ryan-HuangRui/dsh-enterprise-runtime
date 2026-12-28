@@ -62,6 +62,13 @@ node --import tsx/esm demos/retail-ops-lab/scripts/verify-slice2.ts
 ENT_LOCAL_QUOTA_RPM=60 ./demos/retail-ops-lab/scripts/publish-nacos.sh
 ./demos/retail-ops-lab/scripts/start-runtime.sh
 node --import tsx/esm demos/retail-ops-lab/scripts/verify-slice3.ts
+
+# 6) Slice 4 E2E (self-manages 2 replicas :8091/:8092 -> real SIGKILL failover + 0 duplicate side effects + parallel subagent fan-out):
+ENT_LOCAL_QUOTA_RPM=60 ./demos/retail-ops-lab/scripts/publish-nacos.sh
+node --import tsx/esm demos/retail-ops-lab/scripts/verify-slice4.ts
+
+# 7) Self-evaluating 16-case benchmark across Slices 1-4 (regenerates docs/enterprise/benchmark-report.md):
+node --import tsx/esm demos/retail-ops-lab/scripts/run-benchmark.ts
 ```
 
 If port `8080` is already occupied on your machine, pass `ENT_LOCAL_HTTP_PORT=8090` and `ENT_LOCAL_RUNTIME_URL=http://127.0.0.1:8090` to `publish-nacos.sh` and the verification scripts.

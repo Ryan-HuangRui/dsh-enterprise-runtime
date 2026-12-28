@@ -1,5 +1,6 @@
-/** Environment bootstrap for Nacos 3 locators and operational log path. */
+/** Environment bootstrap for Nacos 3 locators, replica identity, and operational log path. */
 
+import { hostname } from 'node:os'
 import { isAbsolute } from 'node:path'
 import { PLACEHOLDER_PATTERN, type NacosV3ClientConfig } from '@dsh-enterprise/catalog-nacos'
 
@@ -10,6 +11,8 @@ export interface EnterpriseBootstrapEnv {
     readonly requestTimeoutMs: number
   }
   readonly logPath: string
+  readonly replicaId: string
+  readonly httpPortOverride?: number
 }
 
 const DEFAULT_LOG_PATH = '/app/logs/enterprise-runtime.log'
@@ -51,6 +54,8 @@ export function resolveEnterpriseBootstrapEnv(env: NodeJS.ProcessEnv): Enterpris
 
   const pollIntervalMs = parsePositiveInt(env.ENT_NACOS_POLL_INTERVAL_MS, DEFAULT_POLL_MS, 'ENT_NACOS_POLL_INTERVAL_MS')
   const requestTimeoutMs = parsePositiveInt(env.ENT_NACOS_REQUEST_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, 'ENT_NACOS_REQUEST_TIMEOUT_MS')
+  const replicaId = env.ENT_REPLICA_ID?.trim() || `${hostname()}-${String(process.pid)}`
+  const httpPortOverride = parseOptionalPort(env.ENT_RUNTIME_HTTP_PORT)
 
   return {
     nacos: {
@@ -64,6 +69,8 @@ export function resolveEnterpriseBootstrapEnv(env: NodeJS.ProcessEnv): Enterpris
       ...(accessToken === undefined ? {} : { accessToken }),
     },
     logPath,
+    replicaId,
+    ...(httpPortOverride === undefined ? {} : { httpPortOverride }),
   }
 }
 
@@ -78,5 +85,14 @@ function parsePositiveInt(raw: string | undefined, fallback: number, name: strin
   if (raw === undefined || raw.trim().length === 0) return fallback
   const n = Number(raw)
   if (!Number.isInteger(n) || n < 100) throw new Error(`${name} must be an integer >= 100`)
+  return n
+}
+
+function parseOptionalPort(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw.trim().length === 0) return undefined
+  const n = Number(raw)
+  if (!Number.isInteger(n) || n < 0 || n > 65_535) {
+    throw new Error('ENT_RUNTIME_HTTP_PORT must be an integer between 0 and 65535')
+  }
   return n
 }
