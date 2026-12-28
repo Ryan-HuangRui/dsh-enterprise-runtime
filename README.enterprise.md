@@ -1,5 +1,7 @@
 # DSH Enterprise Runtime
 
+[English](README.enterprise.md) | [简体中文](README.enterprise.zh-CN.md)
+
 **Production-grade, multi-tenant, headless Enterprise Agent Runtime** built strictly as modular plugins (`@dsh-enterprise/*`) over upstream [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh-v0.3.0-rc.5`, MIT).
 
 > **Zero-Core-Fork Discipline**: Zero lines modified in upstream `packages/core/*`, `vendor/*`, or upstream `README.md`. Every enterprise capability attaches cleanly to official Cordis Services and DSH extension seams, preserving a clean upstream upgrade path.
