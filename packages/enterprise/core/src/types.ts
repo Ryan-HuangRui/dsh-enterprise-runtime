@@ -172,8 +172,29 @@ export interface EnterpriseTurnRecord {
   readonly eventStartSequence: number | null
   readonly eventEndSequence: number | null
   readonly pendingApprovalId: string | null
+  readonly ownerReplicaId: string | null
+  readonly recoveryAttempts: number
+  readonly lastRecoveredAt: string | null
   readonly cancelRequestedAt: string | null
   readonly createdAt: string
+}
+
+/** Side-effect tool idempotency ledger states persisted in `ent_tool_idempotency`. */
+export type ToolIdempotencyStatus = 'IN_PROGRESS' | 'SUCCEEDED' | 'FAILED'
+
+/** Durable side-effect tool execution ledger record guaranteeing 0 duplicate side effects across failover. */
+export interface EnterpriseToolIdempotencyRecord {
+  readonly idempotencyId: string
+  readonly tenantId: string
+  readonly sessionId: string
+  readonly turnId: string
+  readonly toolName: string
+  readonly argsHash: string
+  readonly status: ToolIdempotencyStatus
+  readonly result: unknown
+  readonly ownerReplicaId: string
+  readonly createdAt: string
+  readonly updatedAt: string
 }
 
 /** Sanitized public model route summary advertised by `/v1/capabilities`. */
@@ -247,6 +268,14 @@ export interface PublicGovernanceSummary {
   readonly quotaEnabled: boolean
 }
 
+/** Sanitized public high-availability failover summary advertised by `/v1/capabilities`. */
+export interface PublicHaSummary {
+  readonly enabled: boolean
+  readonly replicaId: string
+  readonly leaseTtlMs: number
+  readonly maxRecoveryAttempts: number
+}
+
 /** Sanitized capabilities response returned by `GET /v1/capabilities`. */
 export interface CapabilitiesDto {
   readonly runtimeProvider: string
@@ -257,6 +286,7 @@ export interface CapabilitiesDto {
   readonly governance?: PublicGovernanceSummary
   readonly sandbox?: PublicSandboxSummary
   readonly context?: PublicContextSummary
+  readonly ha?: PublicHaSummary
 }
 
 /** Stable SSE / event-page projection item. */

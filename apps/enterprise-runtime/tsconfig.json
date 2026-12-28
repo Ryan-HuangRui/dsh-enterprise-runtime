@@ -32,6 +32,7 @@
     { "path": "../../packages/enterprise/governance" },
     { "path": "../../packages/enterprise/context-redis" },
     { "path": "../../packages/enterprise/sandbox-docker" },
-    { "path": "../../packages/enterprise/ops-memory" }
+    { "path": "../../packages/enterprise/ops-memory" },
+    { "path": "../../packages/enterprise/ha-runner" }
   ]
 }

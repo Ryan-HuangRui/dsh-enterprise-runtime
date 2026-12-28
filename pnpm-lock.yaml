@@ -1185,6 +1185,9 @@ importers:
       '@dsh-enterprise/governance':
         specifier: workspace:*
         version: link:../../packages/enterprise/governance
+      '@dsh-enterprise/ha-runner':
+        specifier: workspace:*
+        version: link:../../packages/enterprise/ha-runner
       '@dsh-enterprise/ops-memory':
         specifier: workspace:*
         version: link:../../packages/enterprise/ops-memory
@@ -11767,6 +11770,34 @@ importers:
       '@deepseek-ai/dsh-session-store':
         specifier: workspace:*
         version: link:../../core/session-store
+      '@deepseek-ai/dsh-tools':
+        specifier: workspace:*
+        version: link:../../core/tools
+
+  packages/enterprise/ha-runner:
+    dependencies:
+      '@dsh-enterprise/catalog-nacos':
+        specifier: workspace:*
+        version: link:../catalog-nacos
+      '@dsh-enterprise/core':
+        specifier: workspace:*
+        version: link:../core
+      '@dsh-enterprise/governance':
+        specifier: workspace:*
+        version: link:../governance
+      '@dsh-enterprise/store-mysql':
+        specifier: workspace:*
+        version: link:../store-mysql
+      ioredis:
+        specifier: ^5.6.1
+        version: 5.11.1(supports-color@9.4.0)
+    devDependencies:
+      '@deepseek-ai/cordis':
+        specifier: workspace:~
+        version: link:../../../vendor/cordis
+      '@deepseek-ai/dsh-session':
+        specifier: workspace:*
+        version: link:../../core/session
       '@deepseek-ai/dsh-tools':
         specifier: workspace:*
         version: link:../../core/tools

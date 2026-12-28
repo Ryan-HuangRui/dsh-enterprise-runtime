@@ -96,6 +96,18 @@ export class MysqlSessionPersistence extends SessionPersistence {
     return this.ctx.enterpriseMysql
   }
 
+  /**
+   * Release a stale write-incarnation lock left behind by a `kill -9`'d peer replica.
+   * Callers MUST already hold the Redis distributed Turn Lease before invoking this method.
+   */
+  async reclaimStaleWriter(sessionId: string): Promise<void> {
+    if (this.writers.has(sessionId)) return
+    await this.db.execute(
+      'UPDATE ent_session SET persistence_incarnation = NULL, updated_at = ? WHERE session_id = ?',
+      [new Date(), sessionId],
+    )
+  }
+
   override async create(header: SessionHeader, options?: SessionPersistenceCreateOptions): Promise<SessionHandle> {
     options?.signal?.throwIfAborted()
     const materialized = materializeCreateHeader(header)

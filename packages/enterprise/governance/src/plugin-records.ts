@@ -65,6 +65,23 @@ export interface PatrolBreakGlassRecord {
   readonly reason: string
 }
 
+/** Payload recorded when an HA standby replica recovers an orphaned turn after a peer kill-9 crash. */
+export interface HaTurnRecoveredRecord {
+  readonly turnId: string
+  readonly previousOwnerReplica: string | null
+  readonly recoveredByReplica: string
+  readonly recoveryAttempt: number
+}
+
+/** Payload recorded when a side-effect tool replays its cached result from `ent_tool_idempotency` (0 extra MCP calls). */
+export interface ToolIdempotencyHitRecord {
+  readonly turnId: string
+  readonly toolCallId: string
+  readonly toolName: string
+  readonly argsHash: string
+  readonly idempotencyId: string
+}
+
 declare module '@deepseek-ai/dsh-session' {
   interface PluginRecordMap {
     'plugin:enterprise/policy_denied': PolicyDeniedRecord
@@ -73,6 +90,8 @@ declare module '@deepseek-ai/dsh-session' {
     'plugin:enterprise/approval_resolved': ApprovalResolvedRecord
     'plugin:enterprise/session_attached': SessionAttachedRecord
     'plugin:enterprise/patrol_break_glass': PatrolBreakGlassRecord
+    'plugin:enterprise/ha_turn_recovered': HaTurnRecoveredRecord
+    'plugin:enterprise/tool_idempotency_hit': ToolIdempotencyHitRecord
   }
 }
 
@@ -110,4 +129,14 @@ export function recordSessionAttached(session: Session, data: SessionAttachedRec
 /** Append an ignorable durable `plugin:enterprise/patrol_break_glass` record to the session log. */
 export function recordPatrolBreakGlass(session: Session, data: PatrolBreakGlassRecord): SessionSeq {
   return appendPluginRecord(session, 'plugin:enterprise/patrol_break_glass', data)
+}
+
+/** Append an ignorable durable `plugin:enterprise/ha_turn_recovered` record to the session log. */
+export function recordHaTurnRecovered(session: Session, data: HaTurnRecoveredRecord): SessionSeq {
+  return appendPluginRecord(session, 'plugin:enterprise/ha_turn_recovered', data)
+}
+
+/** Append an ignorable durable `plugin:enterprise/tool_idempotency_hit` record to the session log. */
+export function recordToolIdempotencyHit(session: Session, data: ToolIdempotencyHitRecord): SessionSeq {
+  return appendPluginRecord(session, 'plugin:enterprise/tool_idempotency_hit', data)
 }

@@ -35,6 +35,7 @@
     "@dsh-enterprise/context-redis": "workspace:*",
     "@dsh-enterprise/core": "workspace:*",
     "@dsh-enterprise/governance": "workspace:*",
+    "@dsh-enterprise/ha-runner": "workspace:*",
     "@dsh-enterprise/ops-memory": "workspace:*",
     "@dsh-enterprise/sandbox-docker": "workspace:*",
     "@dsh-enterprise/store-mysql": "workspace:*",

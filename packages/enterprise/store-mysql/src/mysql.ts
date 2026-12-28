@@ -48,9 +48,10 @@ export class EnterpriseMysql extends Service {
   async verifySchema(): Promise<void> {
     await this.pool.query('SELECT session_id, tenant_id, workspace_id, taken_over_by, persistence_revision FROM ent_session LIMIT 0')
     await this.pool.query('SELECT session_id, sequence, event_type, event_json FROM ent_session_event LIMIT 0')
-    await this.pool.query('SELECT turn_id, session_id, idempotency_key, status, pending_approval_id FROM ent_turn LIMIT 0')
+    await this.pool.query('SELECT turn_id, session_id, idempotency_key, status, pending_approval_id, owner_replica_id, recovery_attempts FROM ent_turn LIMIT 0')
     await this.pool.query('SELECT approval_id, tenant_id, workspace_id, session_id, turn_id, status FROM ent_approval LIMIT 0')
     await this.pool.query('SELECT memory_id, tenant_id, workspace_id, fingerprint, status FROM ent_ops_memory LIMIT 0')
+    await this.pool.query('SELECT idempotency_id, tenant_id, session_id, turn_id, tool_name, args_hash, status FROM ent_tool_idempotency LIMIT 0')
   }
 
   /** Report whether the pool can reach MySQL and read required schema anchors. */

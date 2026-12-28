@@ -12,6 +12,7 @@ import {
   type EnterpriseOpsMemoryRecord,
   type EnterpriseSessionRecord,
   type EnterpriseSessionStatus,
+  type EnterpriseToolIdempotencyRecord,
   type EnterpriseTurnRecord,
   type EnterpriseTurnStatus,
   type FrozenSessionSnapshot,
@@ -19,6 +20,7 @@ import {
   type OpsMemoryType,
   type PrincipalType,
   type RuntimeEventDto,
+  type ToolIdempotencyStatus,
   type TurnResult,
 } from '@dsh-enterprise/core'
 import type { RowDataPacket } from 'mysql2/promise'
@@ -33,9 +35,27 @@ export interface ReserveSessionInput {
   readonly principalType: PrincipalType
   readonly profileId: string
   readonly profileVersion: string
+  readonly parentSession?: string
+  readonly origin?: 'subagent' | 'side' | 'rewind'
+  readonly delegationDepth?: number
   readonly correlationContext?: Readonly<Record<string, unknown>>
   readonly frozenSnapshot: FrozenSessionSnapshot
 }
+
+/** Input for claiming a side-effect tool execution in `ent_tool_idempotency`. */
+export interface ClaimToolIdempotencyInput {
+  readonly tenantId: string
+  readonly sessionId: string
+  readonly turnId: string
+  readonly toolName: string
+  readonly argsHash: string
+  readonly ownerReplicaId: string
+}
+
+/** Result of attempting to claim a unique side-effect tool execution slot. */
+export type ClaimToolIdempotencyOutcome =
+  | { readonly kind: 'claimed'; readonly record: EnterpriseToolIdempotencyRecord }
+  | { readonly kind: 'existing'; readonly record: EnterpriseToolIdempotencyRecord }
 
 /** Input for admitting an idempotent turn onto an active session. */
 export interface AdmitTurnInput {
@@ -136,8 +156,25 @@ interface EnterpriseTurnRow extends RowDataPacket {
   event_start_sequence: number | string | null
   event_end_sequence: number | string | null
   pending_approval_id: string | null
+  owner_replica_id: string | null
+  recovery_attempts: number | string
+  last_recovered_at: Date | string | null
   cancel_requested_at: Date | string | null
   created_at: Date | string
+}
+
+interface EnterpriseToolIdempotencyRow extends RowDataPacket {
+  idempotency_id: string
+  tenant_id: string
+  session_id: string
+  turn_id: string
+  tool_name: string
+  args_hash: string
+  status: ToolIdempotencyStatus
+  result_json: string | null
+  owner_replica_id: string
+  created_at: Date | string
+  updated_at: Date | string
 }
 
 interface EnterpriseApprovalRow extends RowDataPacket {
@@ -229,8 +266,9 @@ export class MysqlEnterpriseStore extends Service {
         session_id, tenant_id, workspace_id, owner_subject, principal_type,
         profile_id, profile_version, status, next_sequence, correlation_context,
         frozen_snapshot, snapshot_hash, session_format_version, session_created_at_ms,
-        is_seeded, inherited_event_count, persistence_revision, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PROVISIONING', 0, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?)`,
+        is_seeded, inherited_event_count, parent_session, origin, delegation_depth,
+        persistence_revision, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PROVISIONING', 0, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, 0, ?, ?)`,
       [
         sessionId,
         input.tenantId,
@@ -244,6 +282,9 @@ export class MysqlEnterpriseStore extends Service {
         snapshotHash,
         SESSION_FORMAT_VERSION,
         now.getTime(),
+        input.parentSession ?? null,
+        input.origin ?? null,
+        input.delegationDepth ?? null,
         now,
         now,
       ],
@@ -396,12 +437,46 @@ export class MysqlEnterpriseStore extends Service {
     })
   }
 
-  /** Mark an admitted turn as `RUNNING` with its starting session event sequence. */
-  async markTurnRunning(turnId: string, eventStartSequence: number): Promise<void> {
+  /** Mark an admitted turn as `RUNNING` with its starting session event sequence and owning replica. */
+  async markTurnRunning(turnId: string, eventStartSequence: number, ownerReplicaId?: string): Promise<void> {
     await this.db.execute(
-      "UPDATE ent_turn SET status = 'RUNNING', started_at = ?, event_start_sequence = ? WHERE turn_id = ?",
-      [new Date(), eventStartSequence, turnId],
+      `UPDATE ent_turn
+       SET status = 'RUNNING',
+           started_at = COALESCE(started_at, ?),
+           event_start_sequence = COALESCE(event_start_sequence, ?),
+           owner_replica_id = COALESCE(?, owner_replica_id)
+       WHERE turn_id = ?`,
+      [new Date(), eventStartSequence, ownerReplicaId ?? null, turnId],
     )
+  }
+
+  /** List `RUNNING` turns eligible for cross-replica HA lease recovery. */
+  async listRecoverableTurns(maxRecoveryAttempts: number, limit = 50): Promise<readonly EnterpriseTurnRecord[]> {
+    const capped = Math.max(1, Math.min(200, limit))
+    const rows = await this.db.query<EnterpriseTurnRow[]>(
+      `SELECT * FROM ent_turn
+       WHERE status = 'RUNNING' AND recovery_attempts < ?
+       ORDER BY started_at ASC, created_at ASC
+       LIMIT ?`,
+      [maxRecoveryAttempts, capped],
+    )
+    return rows.map(mapTurnRow)
+  }
+
+  /** Record that `newOwnerReplicaId` claimed recovery ownership of an orphaned turn. */
+  async markTurnRecovered(turnId: string, newOwnerReplicaId: string): Promise<EnterpriseTurnRecord> {
+    const now = new Date()
+    await this.db.execute(
+      `UPDATE ent_turn
+       SET owner_replica_id = ?,
+           recovery_attempts = recovery_attempts + 1,
+           last_recovered_at = ?
+       WHERE turn_id = ? AND status = 'RUNNING'`,
+      [newOwnerReplicaId, now, turnId],
+    )
+    const updated = await this.getTurn(turnId)
+    if (updated === undefined) throw new EnterpriseError('TURN_NOT_FOUND', 'Turn not found', false)
+    return updated
   }
 
   /** Atomically persist terminal turn status/result and release `ent_session.active_turn_id`. */
@@ -744,6 +819,74 @@ export class MysqlEnterpriseStore extends Service {
     return rows.length > 0
   }
 
+  /**
+   * Atomically claim one unique side-effect tool execution slot `(tenantId, sessionId, turnId, toolName, argsHash)`.
+   * Returns `{ kind: 'claimed' }` for a fresh execution or `{ kind: 'existing' }` on duplicate key.
+   */
+  async claimToolIdempotency(input: ClaimToolIdempotencyInput): Promise<ClaimToolIdempotencyOutcome> {
+    const idempotencyId = `idp_${randomUUID()}`
+    const now = new Date()
+    try {
+      await this.db.execute(
+        `INSERT INTO ent_tool_idempotency (
+          idempotency_id, tenant_id, session_id, turn_id, tool_name, args_hash,
+          status, result_json, owner_replica_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'IN_PROGRESS', NULL, ?, ?, ?)`,
+        [
+          idempotencyId,
+          input.tenantId,
+          input.sessionId,
+          input.turnId,
+          input.toolName,
+          input.argsHash,
+          input.ownerReplicaId,
+          now,
+          now,
+        ],
+      )
+      return {
+        kind: 'claimed',
+        record: {
+          idempotencyId,
+          tenantId: input.tenantId,
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          toolName: input.toolName,
+          argsHash: input.argsHash,
+          status: 'IN_PROGRESS',
+          result: null,
+          ownerReplicaId: input.ownerReplicaId,
+          createdAt: now.toISOString(),
+          updatedAt: now.toISOString(),
+        },
+      }
+    } catch (error) {
+      if (!isDuplicateKeyError(error)) throw error
+      const rows = await this.db.query<EnterpriseToolIdempotencyRow[]>(
+        `SELECT * FROM ent_tool_idempotency
+         WHERE tenant_id = ? AND session_id = ? AND turn_id = ? AND tool_name = ? AND args_hash = ?`,
+        [input.tenantId, input.sessionId, input.turnId, input.toolName, input.argsHash],
+      )
+      const row = rows[0]
+      if (row === undefined) throw error
+      return { kind: 'existing', record: mapIdempotencyRow(row) }
+    }
+  }
+
+  /** Record terminal `SUCCEEDED` (with cached sanitized output) or `FAILED` state in `ent_tool_idempotency`. */
+  async completeToolIdempotency(
+    idempotencyId: string,
+    status: 'SUCCEEDED' | 'FAILED',
+    result: unknown,
+  ): Promise<void> {
+    await this.db.execute(
+      `UPDATE ent_tool_idempotency
+       SET status = ?, result_json = ?, updated_at = ?
+       WHERE idempotency_id = ?`,
+      [status, result === undefined ? null : JSON.stringify(result), new Date(), idempotencyId],
+    )
+  }
+
   /** Read paginated persisted events strictly after `afterSequence` (pass `-1` to start from sequence `0`). */
   async readEvents(sessionId: string, afterSequence: number, limit = 200): Promise<readonly RuntimeEventDto[]> {
     const rows = await this.db.query<EnterpriseEventRow[]>(
@@ -812,9 +955,34 @@ function mapTurnRow(row: EnterpriseTurnRow): EnterpriseTurnRecord {
     eventStartSequence: row.event_start_sequence === null ? null : Number(row.event_start_sequence),
     eventEndSequence: row.event_end_sequence === null ? null : Number(row.event_end_sequence),
     pendingApprovalId: row.pending_approval_id,
+    ownerReplicaId: row.owner_replica_id,
+    recoveryAttempts: Number(row.recovery_attempts),
+    lastRecoveredAt: row.last_recovered_at === null ? null : toIso(row.last_recovered_at),
     cancelRequestedAt: row.cancel_requested_at === null ? null : toIso(row.cancel_requested_at),
     createdAt: toIso(row.created_at),
   }
+}
+
+function mapIdempotencyRow(row: EnterpriseToolIdempotencyRow): EnterpriseToolIdempotencyRecord {
+  return {
+    idempotencyId: row.idempotency_id,
+    tenantId: row.tenant_id,
+    sessionId: row.session_id,
+    turnId: row.turn_id,
+    toolName: row.tool_name,
+    argsHash: row.args_hash,
+    status: row.status,
+    result: parseJsonOrNull(row.result_json),
+    ownerReplicaId: row.owner_replica_id,
+    createdAt: toIso(row.created_at),
+    updatedAt: toIso(row.updated_at),
+  }
+}
+
+function isDuplicateKeyError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  const e = error as { code?: unknown; errno?: unknown }
+  return e.code === 'ER_DUP_ENTRY' || e.errno === 1062
 }
 
 function mapApprovalRow(row: EnterpriseApprovalRow): EnterpriseApprovalRecord {

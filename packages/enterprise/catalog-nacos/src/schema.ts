@@ -105,9 +105,19 @@ export const enterpriseContextConfigSchema = z.object({
   maxArtifactReadBytes: z.number().int().min(1024).max(262_144).default(32_768),
 }).strict()
 
+/** Schema for multi-replica HA lease, crash recovery scanning, and side-effect idempotency settings. */
+export const enterpriseHaConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  leaseTtlMs: z.number().int().min(1_000).max(120_000).default(15_000),
+  heartbeatIntervalMs: z.number().int().min(250).max(30_000).default(5_000),
+  recoveryScanIntervalMs: z.number().int().min(500).max(60_000).default(5_000),
+  maxRecoveryAttempts: z.number().int().min(1).max(10).default(3),
+}).strict()
+
 const DEFAULT_GOVERNANCE_CONFIG = enterpriseGovernanceConfigSchema.parse({})
 const DEFAULT_SANDBOX_CONFIG = enterpriseSandboxConfigSchema.parse({})
 const DEFAULT_CONTEXT_CONFIG = enterpriseContextConfigSchema.parse({})
+const DEFAULT_HA_CONFIG = enterpriseHaConfigSchema.parse({})
 
 /** Schema for the hot-reloadable multi-model and multi-MCP Catalog section. */
 export const enterpriseCatalogSchema = z.object({
@@ -167,6 +177,7 @@ export const enterpriseDeploymentSchema = z.object({
     }).strict().optional(),
     sandbox: enterpriseSandboxConfigSchema.default(DEFAULT_SANDBOX_CONFIG),
     context: enterpriseContextConfigSchema.default(DEFAULT_CONTEXT_CONFIG),
+    ha: enterpriseHaConfigSchema.default(DEFAULT_HA_CONFIG),
     governance: enterpriseGovernanceConfigSchema.default(DEFAULT_GOVERNANCE_CONFIG),
     execution: z.object({
       maxActiveTurns: z.number().int().positive().default(16),
@@ -201,6 +212,9 @@ export type EnterpriseSandboxConfig = z.infer<typeof enterpriseSandboxConfigSche
 
 /** Parsed validated Context Spill configuration. */
 export type EnterpriseContextConfig = z.infer<typeof enterpriseContextConfigSchema>
+
+/** Parsed validated High-Availability configuration. */
+export type EnterpriseHaConfig = z.infer<typeof enterpriseHaConfigSchema>
 
 /** Parsed validated Catalog document. */
 export type EnterpriseCatalogDocument = z.infer<typeof enterpriseCatalogSchema>
@@ -250,6 +264,7 @@ export function staticBootFingerprint(deployment: EnterpriseDeployment): string 
     redis: deployment.runtime.redis ?? null,
     sandbox: deployment.runtime.sandbox,
     context: deployment.runtime.context,
+    ha: deployment.runtime.ha,
     execution: deployment.runtime.execution,
     mcp: deployment.runtime.mcp,
   })).digest('hex')
