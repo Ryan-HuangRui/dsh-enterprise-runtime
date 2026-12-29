@@ -9,6 +9,8 @@ import BasicCompactionEngine from '@deepseek-ai/dsh-compaction-basic'
 import ToolResultPruner from '@deepseek-ai/dsh-compaction-tool-result-pruner'
 import WebServer from '@deepseek-ai/dsh-host-webserver'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
+import * as LlmRetry from '@deepseek-ai/dsh-llm-retry'
+import OTel from '@deepseek-ai/dsh-otel'
 import * as RepeatToolReminder from '@deepseek-ai/dsh-repeat-tool-reminder'
 import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
@@ -29,7 +31,7 @@ import {
   type NacosConfigClient,
 } from '@dsh-enterprise/catalog-nacos'
 import { RedisSpillStore } from '@dsh-enterprise/context-redis'
-import { JwtAuthProvider, ProfileRegistry } from '@dsh-enterprise/core'
+import { JwtAuthProvider, OidcJwksAuthProvider, ProfileRegistry } from '@dsh-enterprise/core'
 import { EnterpriseGovernanceService, RedisTenantQuota } from '@dsh-enterprise/governance'
 import { HaRecoveryRunner, RedisTurnLeaseManager, ToolIdempotencyLedger } from '@dsh-enterprise/ha-runner'
 import { OpsMemoryService } from '@dsh-enterprise/ops-memory'
@@ -41,6 +43,7 @@ import {
 } from '@dsh-enterprise/store-mysql'
 import { EnterpriseExecutionCoordinator } from './coordinator.ts'
 import { EnterpriseHttpGateway } from './http.ts'
+import { EnterpriseTelemetryService } from './telemetry.ts'
 
 /** Running Enterprise Runtime application handles owned by process lifecycle. */
 export interface EnterpriseRuntimeApp {
@@ -79,7 +82,11 @@ export async function createEnterpriseRuntime(
 
   const mysqlPersistence = new MysqlSessionPersistence(ctx)
   new MysqlEnterpriseStore(ctx)
-  new JwtAuthProvider(ctx, deployment.runtime.auth)
+  if (deployment.runtime.auth.mode === 'oidc_jwks') {
+    new OidcJwksAuthProvider(ctx, deployment.runtime.auth)
+  } else {
+    new JwtAuthProvider(ctx, deployment.runtime.auth)
+  }
   new ProfileRegistry(ctx)
 
   let spillStore: RedisSpillStore | undefined
@@ -157,7 +164,12 @@ export async function createEnterpriseRuntime(
     ctx.effect(() => offSkills, 'enterprise-skills: unsubscribe nacos updates')
   }
   await activatePlugin(ctx.plugin(AgentRegistry), '@deepseek-ai/dsh-agent')
+  await activatePlugin(ctx.plugin(LlmRetry, {}), '@deepseek-ai/dsh-llm-retry')
   await activatePlugin(ctx.plugin(AgentLoop, {}), '@deepseek-ai/dsh-agent-loop')
+
+  const runtimeVersion = await readAppVersion()
+  await activatePlugin(ctx.plugin(OTel, {}), '@deepseek-ai/dsh-otel')
+  new EnterpriseTelemetryService(ctx, deployment.runtime.telemetry, { replicaId, runtimeVersion })
 
   // 3. Execution coordinator & HTTP/SSE gateway
   const coordinator = new EnterpriseExecutionCoordinator(ctx, {
@@ -177,7 +189,6 @@ export async function createEnterpriseRuntime(
     port: listenPort,
   }), '@deepseek-ai/dsh-host-webserver')
 
-  const runtimeVersion = await readAppVersion()
   const gateway = new EnterpriseHttpGateway(ctx, {
     runtimeVersion,
     replicaId,
@@ -191,6 +202,9 @@ export async function createEnterpriseRuntime(
       replicaId,
       leaseTtlMs: deployment.runtime.ha.leaseTtlMs,
       maxRecoveryAttempts: deployment.runtime.ha.maxRecoveryAttempts,
+    },
+    telemetry: {
+      otelEnabled: deployment.runtime.telemetry.otel.enabled,
     },
   })
   const unmount = gateway.mount()

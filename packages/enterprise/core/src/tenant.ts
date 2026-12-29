@@ -1,7 +1,7 @@
 /** Multi-tenant identity context and pluggable AuthProvider seam (JWT built-in, OIDC/JWKS reserved). */
 
 import { Context, Service } from '@deepseek-ai/cordis'
-import { importSPKI, jwtVerify, SignJWT, type JWTPayload } from 'jose'
+import { createRemoteJWKSet, importSPKI, jwtVerify, SignJWT, type JWTPayload } from 'jose'
 import { z } from 'zod'
 import { EnterpriseError } from './errors.ts'
 
@@ -138,6 +138,119 @@ export class JwtAuthProvider extends AuthProvider {
       scopes: Object.freeze([...parsed.data.scopes]),
     })
   }
+}
+
+/** Optional claim name mapping for enterprise OIDC/JWKS identity providers (Okta, Entra ID, Keycloak). */
+export interface OidcClaimMapping {
+  readonly tenantId?: string | undefined
+  readonly workspaceId?: string | undefined
+  readonly principalType?: string | undefined
+  readonly roles?: string | undefined
+  readonly scopes?: string | undefined
+  readonly defaultWorkspaceId?: string | undefined
+  readonly defaultPrincipalType?: PrincipalType | undefined
+}
+
+/** Configuration for remote OIDC/JWKS JWT verification via `jose` `createRemoteJWKSet`. */
+export interface OidcJwksAuthConfig {
+  readonly jwksUri: string
+  readonly issuer: string
+  readonly audience: string
+  readonly algorithms?: readonly ('RS256' | 'ES256' | 'PS256')[] | undefined
+  readonly cooldownDurationMs?: number | undefined
+  readonly cacheMaxAgeMs?: number | undefined
+  readonly claimMapping?: OidcClaimMapping | undefined
+}
+
+/**
+ * Enterprise OIDC/JWKS AuthProvider (`ctx.enterpriseAuth`).
+ * Verifies asymmetric RS256/ES256/PS256 tokens against a remote JWKS endpoint with bounded caching,
+ * key rotation support, and configurable IdP claim mapping (array or space-delimited OIDC `scope`).
+ */
+export class OidcJwksAuthProvider extends AuthProvider {
+  private readonly jwks: ReturnType<typeof createRemoteJWKSet>
+  private readonly algorithms: ('RS256' | 'ES256' | 'PS256')[]
+
+  constructor(
+    ctx: Context,
+    private readonly config: OidcJwksAuthConfig,
+  ) {
+    super(ctx)
+    const parsedUrl = new URL(config.jwksUri)
+    if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+      throw new Error('OidcJwksAuthProvider jwksUri must use http or https')
+    }
+    this.algorithms = [...(config.algorithms ?? ['RS256'])]
+    this.jwks = createRemoteJWKSet(parsedUrl, {
+      cooldownDuration: config.cooldownDurationMs ?? 30_000,
+      cacheMaxAge: config.cacheMaxAgeMs ?? 600_000,
+    })
+  }
+
+  override async verify(request: Request): Promise<TenantContext> {
+    const token = extractBearerToken(request)
+    let payload: JWTPayload
+    try {
+      const verified = await jwtVerify(token, this.jwks, {
+        algorithms: this.algorithms,
+        issuer: this.config.issuer,
+        audience: this.config.audience,
+      })
+      payload = verified.payload
+    } catch {
+      throw new EnterpriseError('UNAUTHORIZED', 'Bearer token is invalid or expired', false)
+    }
+
+    const mapping = this.config.claimMapping
+    const raw = payload as Record<string, unknown>
+    const subject = readNonEmptyString(raw['sub'])
+    const tenantId = readNonEmptyString(raw[mapping?.tenantId ?? 'tenant_id'])
+    const workspaceId = readNonEmptyString(raw[mapping?.workspaceId ?? 'workspace_id'])
+      ?? mapping?.defaultWorkspaceId
+    const rawPrincipal = readNonEmptyString(raw[mapping?.principalType ?? 'principal_type'])
+      ?? mapping?.defaultPrincipalType
+    const principalType: PrincipalType | undefined = rawPrincipal === 'human' || rawPrincipal === 'service'
+      ? rawPrincipal
+      : undefined
+
+    if (subject === undefined || tenantId === undefined || workspaceId === undefined || principalType === undefined) {
+      throw new EnterpriseError('UNAUTHORIZED', 'OIDC token is missing required enterprise claims', false)
+    }
+
+    const roles = readStringListClaim(raw[mapping?.roles ?? 'roles'])
+    const scopes = readStringListClaim(raw[mapping?.scopes ?? 'scopes'] ?? raw['scope'])
+
+    return Object.freeze({
+      subject,
+      tenantId,
+      workspaceId,
+      principalType,
+      roles: Object.freeze(roles),
+      scopes: Object.freeze(scopes),
+    })
+  }
+}
+
+function readNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 && trimmed.length <= 128 ? trimmed : undefined
+}
+
+function readStringListClaim(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    return value
+      .filter((item): item is string => typeof item === 'string')
+      .map(item => item.trim())
+      .filter(item => item.length > 0 && item.length <= 128)
+  }
+  if (typeof value === 'string') {
+    return value
+      .split(/\s+/u)
+      .map(item => item.trim())
+      .filter(item => item.length > 0 && item.length <= 128)
+  }
+  return []
 }
 
 /** Input claims for signing a local HS256 JWT in tests and local CLI tooling. */

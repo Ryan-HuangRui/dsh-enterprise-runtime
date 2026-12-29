@@ -28,6 +28,7 @@ import {
 import {
   recordApprovalResolved,
   recordHaTurnRecovered,
+  recordModelFallback,
   recordPatrolBreakGlass,
   recordPolicyDenied,
   recordSessionAttached,
@@ -958,7 +959,11 @@ export class EnterpriseExecutionCoordinator extends Service {
       stateBox.agentCtx = agentCtx
       const disposers: Array<() => void> = []
       disposers.push(agentCtx.tools.restrict({ allow: [] }))
-      disposers.push(modelBinding.install(agentCtx, agent))
+      disposers.push(modelBinding.install(agentCtx, agent, {
+        onFallback: (event) => {
+          recordModelFallback(agent.session, event)
+        },
+      }))
       disposers.push(agentCtx.systemPrompt.suppressRuntimeContext())
       const frozenSkills = record.frozenSnapshot.skills ?? []
       const skillCatalog = this.ctx.get('enterpriseSkills')

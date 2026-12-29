@@ -82,6 +82,18 @@ export interface ToolIdempotencyHitRecord {
   readonly idempotencyId: string
 }
 
+/** Payload recorded when a session fails over from an unavailable primary model route to a fallback route. */
+export interface ModelFallbackRecord {
+  readonly fromRouteRef: string
+  readonly fromConfigVersion: string
+  readonly fromModel: string
+  readonly toRouteRef: string
+  readonly toConfigVersion: string
+  readonly toModel: string
+  readonly failureCode: string
+  readonly failureStatus: number | null
+}
+
 declare module '@deepseek-ai/dsh-session' {
   interface PluginRecordMap {
     'plugin:enterprise/policy_denied': PolicyDeniedRecord
@@ -92,6 +104,7 @@ declare module '@deepseek-ai/dsh-session' {
     'plugin:enterprise/patrol_break_glass': PatrolBreakGlassRecord
     'plugin:enterprise/ha_turn_recovered': HaTurnRecoveredRecord
     'plugin:enterprise/tool_idempotency_hit': ToolIdempotencyHitRecord
+    'plugin:enterprise/model_fallback': ModelFallbackRecord
   }
 }
 
@@ -140,4 +153,9 @@ export function recordHaTurnRecovered(session: Session, data: HaTurnRecoveredRec
 /** Append an ignorable durable `plugin:enterprise/tool_idempotency_hit` record to the session log. */
 export function recordToolIdempotencyHit(session: Session, data: ToolIdempotencyHitRecord): SessionSeq {
   return appendPluginRecord(session, 'plugin:enterprise/tool_idempotency_hit', data)
+}
+
+/** Append an ignorable durable `plugin:enterprise/model_fallback` record to the session log. */
+export function recordModelFallback(session: Session, data: ModelFallbackRecord): SessionSeq {
+  return appendPluginRecord(session, 'plugin:enterprise/model_fallback', data)
 }

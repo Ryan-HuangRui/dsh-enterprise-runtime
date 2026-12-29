@@ -61,6 +61,8 @@ describe('@dsh-enterprise/runtime-app', () => {
       '@deepseek-ai/dsh-compaction-tool-result-pruner',
       '@deepseek-ai/dsh-compaction-basic',
       '@deepseek-ai/dsh-repeat-tool-reminder',
+      '@deepseek-ai/dsh-llm-retry',
+      '@deepseek-ai/dsh-otel',
     ]
     for (const pkg of requiredNativeGuardsAndCompaction) expect(source).toContain(pkg)
   })

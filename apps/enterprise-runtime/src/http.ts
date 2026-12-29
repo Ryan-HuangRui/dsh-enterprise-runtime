@@ -12,6 +12,7 @@ import {
   type CapabilitiesDto,
   type OpsMemoryStatus,
   type PublicHaSummary,
+  type PublicTelemetrySummary,
   type RuntimeEventDto,
 } from '@dsh-enterprise/core'
 
@@ -25,6 +26,7 @@ export interface EnterpriseHttpConfig {
   readonly maxInlineTokens: number
   readonly spillStoreEnabled: boolean
   readonly ha: PublicHaSummary
+  readonly telemetry: PublicTelemetrySummary
 }
 
 const nonEmpty = z.string().trim().min(1).max(128)
@@ -366,6 +368,7 @@ export class EnterpriseHttpGateway {
         maxInlineTokens: this.config.maxInlineTokens,
       },
       ha: this.config.ha,
+      telemetry: this.config.telemetry,
     }
   }
 

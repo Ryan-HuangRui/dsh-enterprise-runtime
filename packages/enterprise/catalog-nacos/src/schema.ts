@@ -12,6 +12,18 @@ const headerMap = z.record(nonEmpty, nonEmpty)
 const uniqueNonEmpty = z.array(nonEmpty).min(1)
   .refine(values => new Set(values).size === values.length, 'values must be unique')
 
+const modelRetrySchema = z.object({
+  maxRetries: z.number().int().min(0).max(10).default(3),
+  initialDelayMs: z.number().int().min(10).max(30_000).default(500),
+  maxDelayMs: z.number().int().min(10).max(60_000).default(8_000),
+}).strict()
+
+const modelFallbackTargetSchema = z.object({
+  routeRef: nonEmpty,
+  configVersion: nonEmpty,
+  model: nonEmpty,
+}).strict()
+
 const modelRouteSchema = z.object({
   configVersion: nonEmpty,
   provider: nonEmpty,
@@ -22,6 +34,8 @@ const modelRouteSchema = z.object({
     .refine(values => new Set(values).size === values.length, 'values must be unique')
     .optional()
     .default([]),
+  retry: modelRetrySchema.optional(),
+  fallbackRoutes: z.array(modelFallbackTargetSchema).default([]),
   auth: z.object({ headers: headerMap }).strict(),
 }).strict()
 
@@ -127,11 +141,38 @@ export const enterpriseSkillsConfigSchema = z.object({
   maxReferenceBytes: z.number().int().min(4_096).max(1_048_576).default(262_144),
 }).strict()
 
+/** Schema for optional OpenTelemetry OTLP export via official `@deepseek-ai/dsh-otel`. */
+export const enterpriseTelemetryConfigSchema = z.object({
+  otel: z.object({
+    enabled: z.boolean().default(false),
+    endpoint: z.url().optional(),
+    serviceName: nonEmpty.default('dsh-enterprise-runtime'),
+    headers: headerMap.default({}),
+    scheduledDelayMillis: z.number().int().min(100).max(60_000).default(5_000),
+    maxExportBatchSize: z.number().int().min(1).max(2_048).default(128),
+  }).strict().superRefine((value, ctx) => {
+    if (value.enabled && (value.endpoint === undefined || PLACEHOLDER_PATTERN.test(value.endpoint))) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'telemetry.otel.endpoint must be a real URL when enabled',
+        path: ['endpoint'],
+      })
+    }
+  }).default({
+    enabled: false,
+    serviceName: 'dsh-enterprise-runtime',
+    headers: {},
+    scheduledDelayMillis: 5_000,
+    maxExportBatchSize: 128,
+  }),
+}).strict()
+
 const DEFAULT_GOVERNANCE_CONFIG = enterpriseGovernanceConfigSchema.parse({})
 const DEFAULT_SANDBOX_CONFIG = enterpriseSandboxConfigSchema.parse({})
 const DEFAULT_CONTEXT_CONFIG = enterpriseContextConfigSchema.parse({})
 const DEFAULT_HA_CONFIG = enterpriseHaConfigSchema.parse({})
 const DEFAULT_SKILLS_CONFIG = enterpriseSkillsConfigSchema.parse({})
+const DEFAULT_TELEMETRY_CONFIG = enterpriseTelemetryConfigSchema.parse({})
 
 /** Schema for the hot-reloadable multi-model and multi-MCP Catalog section. */
 export const enterpriseCatalogSchema = z.object({
@@ -144,7 +185,17 @@ export const enterpriseCatalogSchema = z.object({
   }
 })
 
-const jwtAuthSchema = z.discriminatedUnion('algorithm', [
+const oidcClaimMappingSchema = z.object({
+  tenantId: nonEmpty.optional(),
+  workspaceId: nonEmpty.optional(),
+  principalType: nonEmpty.optional(),
+  roles: nonEmpty.optional(),
+  scopes: nonEmpty.optional(),
+  defaultWorkspaceId: nonEmpty.optional(),
+  defaultPrincipalType: z.enum(['human', 'service']).optional(),
+}).strict()
+
+const authConfigSchema = z.union([
   z.object({
     mode: z.literal('jwt'),
     algorithm: z.literal('HS256'),
@@ -158,6 +209,16 @@ const jwtAuthSchema = z.discriminatedUnion('algorithm', [
     issuer: nonEmpty,
     audience: nonEmpty,
     publicKeyPem: nonEmpty,
+  }).strict(),
+  z.object({
+    mode: z.literal('oidc_jwks'),
+    jwksUri: z.url().refine(v => !PLACEHOLDER_PATTERN.test(v), 'jwksUri must not be a placeholder'),
+    issuer: nonEmpty,
+    audience: nonEmpty,
+    algorithms: z.array(z.enum(['RS256', 'ES256', 'PS256'])).min(1).default(['RS256']),
+    cooldownDurationMs: z.number().int().min(1_000).max(300_000).default(30_000),
+    cacheMaxAgeMs: z.number().int().min(5_000).max(86_400_000).default(600_000),
+    claimMapping: oidcClaimMappingSchema.optional(),
   }).strict(),
 ])
 
@@ -178,7 +239,7 @@ export const enterpriseDeploymentSchema = z.object({
       eventPageSize: 200,
       maxRequestBodyBytes: 1024 * 1024,
     }),
-    auth: jwtAuthSchema,
+    auth: authConfigSchema,
     mysql: z.object({
       uri: nonEmpty.refine(v => !PLACEHOLDER_PATTERN.test(v), 'mysql uri must not be a placeholder'),
       connectionLimit: z.number().int().positive().default(10),
@@ -193,6 +254,7 @@ export const enterpriseDeploymentSchema = z.object({
     context: enterpriseContextConfigSchema.default(DEFAULT_CONTEXT_CONFIG),
     ha: enterpriseHaConfigSchema.default(DEFAULT_HA_CONFIG),
     skills: enterpriseSkillsConfigSchema.default(DEFAULT_SKILLS_CONFIG),
+    telemetry: enterpriseTelemetryConfigSchema.default(DEFAULT_TELEMETRY_CONFIG),
     governance: enterpriseGovernanceConfigSchema.default(DEFAULT_GOVERNANCE_CONFIG),
     execution: z.object({
       maxActiveTurns: z.number().int().positive().default(16),
@@ -234,6 +296,15 @@ export type EnterpriseHaConfig = z.infer<typeof enterpriseHaConfigSchema>
 
 /** Parsed validated curated Skills configuration. */
 export type EnterpriseSkillsConfig = z.infer<typeof enterpriseSkillsConfigSchema>
+
+/** Parsed validated Model Retry configuration. */
+export type EnterpriseModelRetryConfig = z.infer<typeof modelRetrySchema>
+
+/** Parsed validated Model Fallback Target configuration. */
+export type EnterpriseModelFallbackTarget = z.infer<typeof modelFallbackTargetSchema>
+
+/** Parsed validated OpenTelemetry configuration. */
+export type EnterpriseTelemetryConfig = z.infer<typeof enterpriseTelemetryConfigSchema>
 
 /** Parsed validated Catalog document. */
 export type EnterpriseCatalogDocument = z.infer<typeof enterpriseCatalogSchema>
@@ -284,6 +355,7 @@ export function staticBootFingerprint(deployment: EnterpriseDeployment): string 
     sandbox: deployment.runtime.sandbox,
     context: deployment.runtime.context,
     ha: deployment.runtime.ha,
+    telemetry: deployment.runtime.telemetry,
     execution: deployment.runtime.execution,
     mcp: deployment.runtime.mcp,
   })).digest('hex')

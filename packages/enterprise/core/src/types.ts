@@ -284,6 +284,11 @@ export interface PublicSkillSummary {
   readonly referenceCount: number
 }
 
+/** Sanitized public telemetry summary advertised by `/v1/capabilities` (never exposes endpoints or headers). */
+export interface PublicTelemetrySummary {
+  readonly otelEnabled: boolean
+}
+
 /** Sanitized capabilities response returned by `GET /v1/capabilities`. */
 export interface CapabilitiesDto {
   readonly runtimeProvider: string
@@ -296,6 +301,7 @@ export interface CapabilitiesDto {
   readonly sandbox?: PublicSandboxSummary
   readonly context?: PublicContextSummary
   readonly ha?: PublicHaSummary
+  readonly telemetry?: PublicTelemetrySummary
 }
 
 /** Stable SSE / event-page projection item. */

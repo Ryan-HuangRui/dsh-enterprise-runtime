@@ -3,13 +3,20 @@
 import { createHash } from 'node:crypto'
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { PublicMcpServer, PublicModelRoute } from '@dsh-enterprise/core'
-import { parseEnterpriseCatalogDocument, type EnterpriseCatalogDocument } from './schema.ts'
+import {
+  parseEnterpriseCatalogDocument,
+  type EnterpriseCatalogDocument,
+  type EnterpriseModelFallbackTarget,
+  type EnterpriseModelRetryConfig,
+} from './schema.ts'
 import type { NacosConfigClient } from './transport.ts'
 
 /** Process-local sensitive model route (never serialized into logs, DB, or public DTOs). */
 export interface SensitiveModelRoute extends PublicModelRoute {
   readonly api?: string
   readonly baseURL: string
+  readonly retry?: EnterpriseModelRetryConfig
+  readonly fallbackRoutes: readonly EnterpriseModelFallbackTarget[]
   readonly authHeaders: Readonly<Record<string, string>>
 }
 
@@ -56,6 +63,8 @@ export class EnterpriseCatalogGeneration {
         ...pub,
         ...(route.api === undefined ? {} : { api: route.api }),
         baseURL: route.baseURL,
+        ...(route.retry === undefined ? {} : { retry: Object.freeze({ ...route.retry }) }),
+        fallbackRoutes: Object.freeze(route.fallbackRoutes.map(item => Object.freeze({ ...item }))),
         authHeaders: Object.freeze({ ...route.auth.headers }),
       }))
     }
