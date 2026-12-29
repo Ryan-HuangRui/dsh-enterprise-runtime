@@ -164,6 +164,7 @@ export class EnterpriseExecutionCoordinator extends Service {
     private readonly config: {
       readonly replicaId: string
       readonly maxActiveTurns: number
+      readonly maxStepsPerTurnOverride?: number
       readonly maxArtifactReadBytes: number
       readonly spillStore: RedisSpillStore | undefined
       readonly mysqlPersistence: MysqlSessionPersistence
@@ -1054,8 +1055,9 @@ export class EnterpriseExecutionCoordinator extends Service {
       }))
 
       // Enforce declarative per-turn step limit without modifying DSH agent-loop.
+      const maxSteps = this.config.maxStepsPerTurnOverride ?? profile.limits.maxStepsPerTurn
       disposers.push(agentCtx.on('agent/pre-step', async (payload, next) => {
-        if (payload.step > profile.limits.maxStepsPerTurn) {
+        if (payload.step > maxSteps) {
           return { kind: 'reject' }
         }
         return await next()
@@ -1596,6 +1598,19 @@ export class EnterpriseExecutionCoordinator extends Service {
         tracker.error = new EnterpriseError('MODEL_UPSTREAM_ERROR', 'Model request failed', true)
       } else if (reason.kind === 'aborted' && tracker.pendingApproval === null) {
         tracker.cancelled = true
+      } else if (reason.kind === 'blocked') {
+        const profile = this.ctx.enterpriseProfiles.require(live.record.profileId)
+        const maxSteps = this.config.maxStepsPerTurnOverride ?? profile.limits.maxStepsPerTurn
+        const notice = `\n\n[Stopped: reached maxStepsPerTurn (${String(maxSteps)}). Send a follow-up message on this session to continue from collected evidence.]`
+        tracker.finalMessage = `${tracker.finalMessage}${notice}`
+        this.emitToListeners(live.record.sessionId, {
+          sessionId: live.record.sessionId,
+          turnId: tracker.turnId,
+          sequence: event.seq,
+          type: 'assistant_delta',
+          time,
+          data: { delta: notice },
+        })
       }
     }
   }

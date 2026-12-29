@@ -140,6 +140,9 @@ export async function createEnterpriseRuntime(
   const coordinator = new EnterpriseExecutionCoordinator(ctx, {
     replicaId,
     maxActiveTurns: deployment.runtime.execution.maxActiveTurns,
+    ...(deployment.runtime.execution.maxStepsPerTurn === undefined
+      ? {}
+      : { maxStepsPerTurnOverride: deployment.runtime.execution.maxStepsPerTurn }),
     maxArtifactReadBytes: deployment.runtime.context.maxArtifactReadBytes,
     spillStore,
     mysqlPersistence,

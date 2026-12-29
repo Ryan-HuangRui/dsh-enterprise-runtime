@@ -182,6 +182,7 @@ export const enterpriseDeploymentSchema = z.object({
     execution: z.object({
       maxActiveTurns: z.number().int().positive().default(16),
       eventWatchPageSize: z.number().int().positive().default(100),
+      maxStepsPerTurn: z.number().int().min(1).max(200).optional(),
     }).strict().default({
       maxActiveTurns: 16,
       eventWatchPageSize: 100,
