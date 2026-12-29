@@ -959,27 +959,25 @@ export class EnterpriseExecutionCoordinator extends Service {
       disposers.push(agentCtx.tools.restrict({ allow: [] }))
       disposers.push(modelBinding.install(agentCtx, agent))
       disposers.push(agentCtx.systemPrompt.suppressRuntimeContext())
+      const frozenSkills = record.frozenSnapshot.skills ?? []
+      const skillCatalog = this.ctx.get('enterpriseSkills')
+      const skillCatalogPrompt = skillCatalog !== undefined && frozenSkills.length > 0
+        ? skillCatalog.buildCatalogPrompt(frozenSkills)
+        : undefined
+      const fullSystemPrompt = skillCatalogPrompt === undefined
+        ? profile.systemPrompt
+        : `${profile.systemPrompt}\n\n${skillCatalogPrompt}`
+
       disposers.push(agentCtx.systemPrompt.section({
         name: 'enterprise:profile',
         order: 0,
         complete: true,
-        text: profile.systemPrompt,
+        text: fullSystemPrompt,
       }))
 
       const disposeMcp = mcpBinding.install(agentCtx)
 
-      const frozenSkills = record.frozenSnapshot.skills ?? []
-      const skillCatalog = this.ctx.get('enterpriseSkills')
       if (skillCatalog !== undefined && frozenSkills.length > 0) {
-        const catalogPrompt = skillCatalog.buildCatalogPrompt(frozenSkills)
-        if (catalogPrompt !== undefined) {
-          disposers.push(agentCtx.systemPrompt.section({
-            name: 'enterprise:skills',
-            order: 1,
-            complete: true,
-            text: catalogPrompt,
-          }))
-        }
         disposers.push(agentCtx.tools.register(skillCatalog.createLoadSkillTool(frozenSkills)))
         disposers.push(agentCtx.tools.register(skillCatalog.createReadSkillReferenceTool(frozenSkills)))
       }

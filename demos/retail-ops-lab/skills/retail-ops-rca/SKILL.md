@@ -1,6 +1,6 @@
 ---
 name: retail-ops-rca
-description: Retail store POS and settlement root-cause analysis playbook: maps error codes, log/metrics query order, reconciliation batch diffing in Docker sandbox, and HITL write-action boundaries.
+description: "Retail store POS and settlement root-cause analysis playbook: maps error codes, log/metrics query order, reconciliation batch diffing in Docker sandbox, and HITL write-action boundaries."
 ---
 
 # Retail Store Operations RCA Playbook
