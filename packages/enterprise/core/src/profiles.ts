@@ -49,6 +49,10 @@ export interface ProfileSpec {
   readonly sandbox: {
     readonly enabled: boolean
   }
+  /** Optional progressive Skill catalog policy (defaults to enabled when omitted). */
+  readonly skills?: {
+    readonly enabled: boolean
+  }
 }
 
 /** Public sanitized summary of a registered Profile for `/v1/capabilities`. */
@@ -104,6 +108,7 @@ export const BUILTIN_PROFILES: readonly ProfileSpec[] = Object.freeze([
     limits: Object.freeze({ maxStepsPerTurn: 40 }),
     memory: Object.freeze({ readEnabled: true, writeEnabled: false }),
     sandbox: Object.freeze({ enabled: true }),
+    skills: Object.freeze({ enabled: true }),
   }),
   Object.freeze({
     id: 'eval_runner',
@@ -126,6 +131,7 @@ export const BUILTIN_PROFILES: readonly ProfileSpec[] = Object.freeze([
     limits: Object.freeze({ maxStepsPerTurn: 12 }),
     memory: Object.freeze({ readEnabled: false, writeEnabled: false }),
     sandbox: Object.freeze({ enabled: false }),
+    skills: Object.freeze({ enabled: false }),
   }),
   Object.freeze({
     id: 'ops_patrol',
@@ -143,6 +149,7 @@ export const BUILTIN_PROFILES: readonly ProfileSpec[] = Object.freeze([
     limits: Object.freeze({ maxStepsPerTurn: 40 }),
     memory: Object.freeze({ readEnabled: true, writeEnabled: true }),
     sandbox: Object.freeze({ enabled: true }),
+    skills: Object.freeze({ enabled: true }),
   }),
 ])
 

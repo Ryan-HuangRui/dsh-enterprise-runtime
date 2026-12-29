@@ -97,6 +97,11 @@ runtime:
     heartbeatIntervalMs: ${ENT_LOCAL_HA_HEARTBEAT_MS:-1000}
     recoveryScanIntervalMs: ${ENT_LOCAL_HA_SCAN_MS:-1000}
     maxRecoveryAttempts: ${ENT_LOCAL_HA_MAX_ATTEMPTS:-3}
+  skills:
+    enabled: ${ENT_LOCAL_SKILLS_ENABLED:-true}
+    maxReferenceBytes: 262144
+    directories:
+      - path: "${REPO_ROOT}/demos/retail-ops-lab/skills"
   governance:
     defaultRisk: READ
     rules:

@@ -42,6 +42,7 @@ export interface CreateSessionInput {
   readonly profile: string
   readonly modelSelection: ModelSelection
   readonly mcpBindings?: readonly McpBindingSelection[]
+  readonly skillBindings?: readonly string[]
   readonly correlationContext?: Readonly<Record<string, unknown>>
 }
 
@@ -236,6 +237,15 @@ export class EnterpriseExecutionCoordinator extends Service {
         }
       }
 
+      const skillsAllowed = profile.skills?.enabled !== false
+      if (!skillsAllowed && (input.skillBindings?.length ?? 0) > 0) {
+        throw new EnterpriseError('PROFILE_INPUT_INVALID', `Profile "${profile.id}" does not allow skill bindings`, false)
+      }
+      const skillCatalog = this.ctx.get('enterpriseSkills')
+      const resolvedSkills = skillsAllowed && skillCatalog !== undefined
+        ? skillCatalog.resolveSessionSkills(input.skillBindings)
+        : []
+
       const modelBinding = this.ctx.enterpriseModelResolver.resolve(input.modelSelection)
       const mcpBinding = await this.ctx.enterpriseMcp.freeze(mcpSelections)
 
@@ -244,6 +254,7 @@ export class EnterpriseExecutionCoordinator extends Service {
         profileVersion: profile.version,
         model: modelBinding.snapshot,
         mcpServers: mcpBinding.snapshots,
+        ...(resolvedSkills.length === 0 ? {} : { skills: resolvedSkills }),
       })
 
       const sessionId = `ses_${randomUUID()}`
@@ -956,6 +967,22 @@ export class EnterpriseExecutionCoordinator extends Service {
       }))
 
       const disposeMcp = mcpBinding.install(agentCtx)
+
+      const frozenSkills = record.frozenSnapshot.skills ?? []
+      const skillCatalog = this.ctx.get('enterpriseSkills')
+      if (skillCatalog !== undefined && frozenSkills.length > 0) {
+        const catalogPrompt = skillCatalog.buildCatalogPrompt(frozenSkills)
+        if (catalogPrompt !== undefined) {
+          disposers.push(agentCtx.systemPrompt.section({
+            name: 'enterprise:skills',
+            order: 1,
+            complete: true,
+            text: catalogPrompt,
+          }))
+        }
+        disposers.push(agentCtx.tools.register(skillCatalog.createLoadSkillTool(frozenSkills)))
+        disposers.push(agentCtx.tools.register(skillCatalog.createReadSkillReferenceTool(frozenSkills)))
+      }
 
       if (this.config.spillStore !== undefined) {
         disposers.push(agentCtx.tools.register(

@@ -93,6 +93,7 @@ export interface FrozenSessionSnapshot {
   readonly profileVersion: string
   readonly model: FrozenModelSnapshot
   readonly mcpServers: readonly FrozenMcpSnapshot[]
+  readonly skills?: readonly string[]
 }
 
 /** Durable enterprise session metadata record. */
@@ -276,6 +277,13 @@ export interface PublicHaSummary {
   readonly maxRecoveryAttempts: number
 }
 
+/** Sanitized public skill summary advertised by `/v1/capabilities` (never exposes host paths). */
+export interface PublicSkillSummary {
+  readonly name: string
+  readonly description: string
+  readonly referenceCount: number
+}
+
 /** Sanitized capabilities response returned by `GET /v1/capabilities`. */
 export interface CapabilitiesDto {
   readonly runtimeProvider: string
@@ -283,6 +291,7 @@ export interface CapabilitiesDto {
   readonly profiles: readonly PublicProfileSummary[]
   readonly modelRoutes: readonly PublicModelRoute[]
   readonly mcpServers: readonly PublicMcpServer[]
+  readonly skills?: readonly PublicSkillSummary[]
   readonly governance?: PublicGovernanceSummary
   readonly sandbox?: PublicSandboxSummary
   readonly context?: PublicContextSummary

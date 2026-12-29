@@ -20,6 +20,7 @@ import {
   EnterpriseDeploymentSource,
   EnterpriseMcpFederation,
   EnterpriseModelResolver,
+  EnterpriseSkillCatalog,
   type EnterpriseDeployment,
   type NacosConfigClient,
 } from '@dsh-enterprise/catalog-nacos'
@@ -133,6 +134,18 @@ export async function createEnterpriseRuntime(
     }), '@deepseek-ai/dsh-spill-policy')
   }
   await activatePlugin(ctx.plugin(SkillRegistry, {}), '@deepseek-ai/dsh-skill')
+  const skillCatalog = new EnterpriseSkillCatalog(ctx, deployment.runtime.skills)
+  await skillCatalog.refresh()
+  if (catalogClient instanceof EnterpriseDeploymentSource) {
+    const offSkills = catalogClient.onSkillsUpdate((next) => {
+      void skillCatalog.updateConfig(next)
+        .then(() => { ctx.logger.info('enterprise-skills: applied hot-reloaded skills configuration') })
+        .catch((error: unknown) => {
+          ctx.logger.warn(`enterprise-skills: hot-reload refresh failed: ${error instanceof Error ? error.message : String(error)}`)
+        })
+    })
+    ctx.effect(() => offSkills, 'enterprise-skills: unsubscribe nacos updates')
+  }
   await activatePlugin(ctx.plugin(AgentRegistry), '@deepseek-ai/dsh-agent')
   await activatePlugin(ctx.plugin(AgentLoop, {}), '@deepseek-ai/dsh-agent-loop')
 

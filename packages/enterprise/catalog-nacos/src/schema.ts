@@ -114,10 +114,24 @@ export const enterpriseHaConfigSchema = z.object({
   maxRecoveryAttempts: z.number().int().min(1).max(10).default(3),
 }).strict()
 
+/** Schema for one curated filesystem Skill root with optional allowlist. */
+export const enterpriseSkillDirectorySchema = z.object({
+  path: nonEmpty,
+  allowlist: z.array(nonEmpty).optional(),
+}).strict()
+
+/** Schema for hot-reloadable curated Skill catalog mounted onto DSH `ctx.skills`. */
+export const enterpriseSkillsConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  directories: z.array(enterpriseSkillDirectorySchema).default([]),
+  maxReferenceBytes: z.number().int().min(4_096).max(1_048_576).default(262_144),
+}).strict()
+
 const DEFAULT_GOVERNANCE_CONFIG = enterpriseGovernanceConfigSchema.parse({})
 const DEFAULT_SANDBOX_CONFIG = enterpriseSandboxConfigSchema.parse({})
 const DEFAULT_CONTEXT_CONFIG = enterpriseContextConfigSchema.parse({})
 const DEFAULT_HA_CONFIG = enterpriseHaConfigSchema.parse({})
+const DEFAULT_SKILLS_CONFIG = enterpriseSkillsConfigSchema.parse({})
 
 /** Schema for the hot-reloadable multi-model and multi-MCP Catalog section. */
 export const enterpriseCatalogSchema = z.object({
@@ -178,6 +192,7 @@ export const enterpriseDeploymentSchema = z.object({
     sandbox: enterpriseSandboxConfigSchema.default(DEFAULT_SANDBOX_CONFIG),
     context: enterpriseContextConfigSchema.default(DEFAULT_CONTEXT_CONFIG),
     ha: enterpriseHaConfigSchema.default(DEFAULT_HA_CONFIG),
+    skills: enterpriseSkillsConfigSchema.default(DEFAULT_SKILLS_CONFIG),
     governance: enterpriseGovernanceConfigSchema.default(DEFAULT_GOVERNANCE_CONFIG),
     execution: z.object({
       maxActiveTurns: z.number().int().positive().default(16),
@@ -216,6 +231,9 @@ export type EnterpriseContextConfig = z.infer<typeof enterpriseContextConfigSche
 
 /** Parsed validated High-Availability configuration. */
 export type EnterpriseHaConfig = z.infer<typeof enterpriseHaConfigSchema>
+
+/** Parsed validated curated Skills configuration. */
+export type EnterpriseSkillsConfig = z.infer<typeof enterpriseSkillsConfigSchema>
 
 /** Parsed validated Catalog document. */
 export type EnterpriseCatalogDocument = z.infer<typeof enterpriseCatalogSchema>

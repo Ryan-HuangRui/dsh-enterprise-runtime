@@ -40,6 +40,7 @@ const createSessionBodySchema = z.object({
     serverRef: nonEmpty,
     configVersion: nonEmpty,
   }).strict()).optional(),
+  skillBindings: z.array(nonEmpty).optional(),
   correlationContext: z.record(z.string(), z.unknown()).optional(),
 }).strict()
 
@@ -147,6 +148,7 @@ export class EnterpriseHttpGateway {
               : { reasoningEffort: body.modelSelection.reasoningEffort }),
           },
           ...(body.mcpBindings === undefined ? {} : { mcpBindings: body.mcpBindings }),
+          ...(body.skillBindings === undefined ? {} : { skillBindings: body.skillBindings }),
           ...(body.correlationContext === undefined ? {} : { correlationContext: body.correlationContext }),
         })
         return jsonResponse(session, 201)
@@ -349,12 +351,14 @@ export class EnterpriseHttpGateway {
   private buildCapabilities(): CapabilitiesDto {
     const pub = this.ctx.enterpriseCatalog.generations.currentPublic()
     const sandbox = this.ctx.get('enterpriseSandbox')
+    const skills = this.ctx.get('enterpriseSkills')
     return {
       runtimeProvider: 'dsh-enterprise',
       runtimeVersion: this.config.runtimeVersion,
       profiles: this.ctx.enterpriseProfiles.listPublic(),
       modelRoutes: pub.modelRoutes,
       mcpServers: pub.mcpServers,
+      ...(skills === undefined ? {} : { skills: skills.listPublic() }),
       governance: this.ctx.enterpriseGovernance.publicSummary(this.ctx.get('enterpriseQuota') !== undefined),
       ...(sandbox === undefined ? {} : { sandbox: sandbox.publicSummary() }),
       context: {

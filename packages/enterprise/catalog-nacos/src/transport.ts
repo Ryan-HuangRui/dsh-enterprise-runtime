@@ -6,6 +6,7 @@ import {
   staticBootFingerprint,
   type EnterpriseDeployment,
   type EnterpriseGovernanceConfig,
+  type EnterpriseSkillsConfig,
 } from './schema.ts'
 
 /** Connection settings for the Nacos 3 Client API. */
@@ -185,6 +186,7 @@ export class EnterpriseDeploymentSource implements NacosConfigClient {
   #subscribed = false
   #closePromise: Promise<void> | undefined
   readonly #governanceListeners = new Set<(config: EnterpriseGovernanceConfig) => void>()
+  readonly #skillsListeners = new Set<(config: EnterpriseSkillsConfig) => void>()
 
   constructor(
     config: Omit<NacosV3ClientConfig, 'pollIntervalMs' | 'requestTimeoutMs'> & {
@@ -221,7 +223,13 @@ export class EnterpriseDeploymentSource implements NacosConfigClient {
     return () => { this.#governanceListeners.delete(listener) }
   }
 
-  /** Poll Nacos and publish Catalog + Governance updates while static boot sections remain unchanged. */
+  /** Subscribe to hot-reloaded `runtime.skills` updates from Nacos polling. */
+  onSkillsUpdate(listener: (config: EnterpriseSkillsConfig) => void): () => void {
+    this.#skillsListeners.add(listener)
+    return () => { this.#skillsListeners.delete(listener) }
+  }
+
+  /** Poll Nacos and publish Catalog + Governance + Skills updates while static boot sections remain unchanged. */
   subscribe(listener: (content: string) => void, onError: () => void = () => {}): () => void {
     if (this.#closePromise !== undefined) throw new Error('Enterprise deployment source is closed')
     if (this.#subscribed) throw new Error('Enterprise deployment source is already subscribed')
@@ -235,7 +243,10 @@ export class EnterpriseDeploymentSource implements NacosConfigClient {
         this.#deployment = next
         listener(serializeCatalogSection(next))
         for (const govListener of this.#governanceListeners) {
-          try { govListener(next.runtime.governance) } catch { /* listener failure isolated */ }
+          safeCallback(() => { govListener(next.runtime.governance) })
+        }
+        for (const skillListener of this.#skillsListeners) {
+          safeCallback(() => { skillListener(next.runtime.skills) })
         }
       } catch {
         safeCallback(onError)

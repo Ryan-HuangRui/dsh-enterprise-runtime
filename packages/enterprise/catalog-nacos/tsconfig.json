@@ -12,6 +12,7 @@
     { "path": "../../llm/llm-pi-ai" },
     { "path": "../../core/agent" },
     { "path": "../../core/tools" },
+    { "path": "../../skill/skill" },
     { "path": "../../mcp/mcp-client" },
     { "path": "../core" }
   ]
