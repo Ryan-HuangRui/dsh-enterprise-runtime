@@ -98,6 +98,7 @@ declare module '@deepseek-ai/dsh-session' {
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     'enterprise-approval': { kind: 'enterprise-approval'; approvalId: string }
+    'enterprise-step-wrapup': { kind: 'enterprise-step-wrapup'; form: 'notice'; step: number; maxSteps: number }
   }
 }
 

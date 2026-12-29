@@ -1101,11 +1101,40 @@ export class EnterpriseExecutionCoordinator extends Service {
         getSession: () => agent.session,
       }))
 
-      // Enforce declarative per-turn step limit without modifying DSH agent-loop.
+      // Enforce declarative per-turn step budget with Soft Wrap-Up on the final step
+      // (so the model synthesizes a complete answer instead of stopping abruptly) plus hard ceiling.
       const maxSteps = this.config.maxStepsPerTurnOverride ?? profile.limits.maxStepsPerTurn
+      const requiredStructuredTool = profile.output.mode === 'structured_tool' ? profile.output.toolName : null
+      let wrapUpActive = false
+
+      disposers.push(agentCtx.on('tools/pre-execute', async (exec, next) => {
+        if (wrapUpActive && exec.name !== requiredStructuredTool) {
+          return {
+            kind: 'deny',
+            reason: `STEP_BUDGET_WRAPUP: Final step (${String(maxSteps)}/${String(maxSteps)}) reached; external tool calls are disabled. Synthesize your final answer now.`,
+            info: { name: 'StepBudgetWrapUpError', code: 'STEP_BUDGET_WRAPUP' },
+          }
+        }
+        return await next()
+      }, { prepend: true }))
+
       disposers.push(agentCtx.on('agent/pre-step', async (payload, next) => {
+        if (payload.step === 1) wrapUpActive = false
         if (payload.step > maxSteps) {
           return { kind: 'reject' }
+        }
+        if (maxSteps >= 2 && payload.step === maxSteps) {
+          wrapUpActive = true
+          const decision = await next()
+          if (decision.kind !== 'enter') return decision
+          const wrapUpPrompt = requiredStructuredTool !== null
+            ? `[Step budget final step (${String(payload.step)}/${String(maxSteps)})]: Stop external exploration and immediately call "${requiredStructuredTool}" with your authoritative structured verdict based on collected evidence.`
+            : `[Step budget final step (${String(payload.step)}/${String(maxSteps)})]: External tool calls are disabled for this final step. Synthesize a complete, structured final answer using only the evidence gathered so far—clearly separating verified facts, conclusions, and remaining gaps—and let the user know they can send a follow-up message on this session to continue.`
+          const noticeMsg = createUserMessage({
+            content: [{ type: 'text', text: wrapUpPrompt }],
+            source: { kind: 'enterprise-step-wrapup', form: 'notice', step: payload.step, maxSteps },
+          })
+          return { ...decision, messages: [...decision.messages, noticeMsg] }
         }
         return await next()
       }))

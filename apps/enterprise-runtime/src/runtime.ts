@@ -5,14 +5,18 @@ import { hostname } from 'node:os'
 import { Context, FiberState, type Fiber } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
+import BasicCompactionEngine from '@deepseek-ai/dsh-compaction-basic'
+import ToolResultPruner from '@deepseek-ai/dsh-compaction-tool-result-pruner'
 import WebServer from '@deepseek-ai/dsh-host-webserver'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
+import * as RepeatToolReminder from '@deepseek-ai/dsh-repeat-tool-reminder'
 import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SessionStore from '@deepseek-ai/dsh-session-store'
 import SkillRegistry from '@deepseek-ai/dsh-skill'
 import * as SpillPolicy from '@deepseek-ai/dsh-spill-policy'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import {
@@ -121,6 +125,9 @@ export async function createEnterpriseRuntime(
   await activatePlugin(ctx.plugin(SessionStore), '@deepseek-ai/dsh-session-store')
   await activatePlugin(ctx.plugin(PersistedSessionDataService), '@deepseek-ai/dsh-session-data-persisted')
   await activatePlugin(ctx.plugin(SessionProjectionRegistry), '@deepseek-ai/dsh-session-projection')
+  await activatePlugin(ctx.plugin(TokenMeter, {}), '@deepseek-ai/dsh-token-meter')
+  await activatePlugin(ctx.plugin(ToolResultPruner, {}), '@deepseek-ai/dsh-compaction-tool-result-pruner')
+  await activatePlugin(ctx.plugin(BasicCompactionEngine, {}), '@deepseek-ai/dsh-compaction-basic')
   await activatePlugin(ctx.plugin(SystemPrompt, {
     includeHarnessIdentity: false,
     includeRuntimeContext: false,
@@ -128,6 +135,9 @@ export async function createEnterpriseRuntime(
   }), '@deepseek-ai/dsh-system-prompt')
   await activatePlugin(ctx.plugin(ToolRuntime), '@deepseek-ai/dsh-tools')
   await activatePlugin(ctx.plugin(NativeToolRegistry), '@deepseek-ai/dsh-tool-registry-native')
+  await activatePlugin(ctx.plugin(RepeatToolReminder, {
+    thresholds: [3, 5, 8],
+  }), '@deepseek-ai/dsh-repeat-tool-reminder')
   if (spillStore !== undefined) {
     await activatePlugin(ctx.plugin(SpillPolicy, {
       maxInlineTokens: deployment.runtime.context.maxInlineTokens,

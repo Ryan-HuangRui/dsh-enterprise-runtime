@@ -55,5 +55,13 @@ describe('@dsh-enterprise/runtime-app', () => {
     ]
     for (const pkg of forbidden) expect(source).not.toContain(pkg)
     expect(source).not.toContain('process.exit')
+
+    const requiredNativeGuardsAndCompaction = [
+      '@deepseek-ai/dsh-token-meter',
+      '@deepseek-ai/dsh-compaction-tool-result-pruner',
+      '@deepseek-ai/dsh-compaction-basic',
+      '@deepseek-ai/dsh-repeat-tool-reminder',
+    ]
+    for (const pkg of requiredNativeGuardsAndCompaction) expect(source).toContain(pkg)
   })
 })
