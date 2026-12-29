@@ -31,6 +31,7 @@ import {
   recordPatrolBreakGlass,
   recordPolicyDenied,
   recordSessionAttached,
+  redactJsonPayload,
 } from '@dsh-enterprise/governance'
 import type { ActiveTurnLease } from '@dsh-enterprise/ha-runner'
 import type {} from '@dsh-enterprise/ops-memory'
@@ -1023,6 +1024,27 @@ export class EnterpriseExecutionCoordinator extends Service {
         }
         disposers.push(agentCtx.tools.register(structuredTool))
       }
+
+      // Prevent nested spill-policy loops on bounded reader tools (`read_artifact`, `load_skill`)
+      // while preserving `tools/post-execute` PII/secret redaction inside `next()`.
+      disposers.push(agentCtx.on('tools/post-execute', async (exec, result, next) => {
+        const decision = await next()
+        if (
+          decision.kind !== 'accept'
+          || result.isError
+          || (exec.name !== 'read_artifact' && exec.name !== 'load_skill')
+        ) {
+          return decision
+        }
+        const scrubbed = this.ctx.enterpriseGovernance.currentConfig().redaction.enabled
+          ? redactJsonPayload(result.value).redacted
+          : result.value
+        return {
+          kind: 'accept',
+          value: scrubbed,
+          ...(decision.additionalContexts === undefined ? {} : { additionalContexts: decision.additionalContexts }),
+        }
+      }))
 
       // Install Slice 2 Governance: Monotonic ToolGuard, HITL suspend, and post-execute redaction.
       disposers.push(this.ctx.enterpriseGovernance.installOnAgent(agentCtx, {
