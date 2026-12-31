@@ -2,33 +2,39 @@
 # section, a hash of its English and Chinese blocks outside code blocks and generated regions.
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write README.md
-/deepseek-harness:
-  en: f68c4f080ce55ff2
-  zh: 88a76d7f7f0b260e
-/deepseek-harness/developer-preview:
-  en: 4ef4d8a71ac143f0
-  zh: 1bfc3149ba8e5543
-/deepseek-harness/run:
-  en: 4e0248e4c6474fc6
-  zh: eb2fb8d78c7d6bc0
-/deepseek-harness/run/run-from-npm:
-  en: e22005cd42e6cbad
-  zh: 0f536f4208df1d60
-/deepseek-harness/run/run-from-source:
-  en: 819e3f7c144d0d64
-  zh: de815f040975dba7
-/deepseek-harness/community-and-support:
-  en: 20acf6451fdc869b
-  zh: d06246dd019ecef7
-/deepseek-harness/contributing:
-  en: cabc2d3e9f8898bd
-  zh: 83b6d238bae29ce3
-/deepseek-harness/development:
-  en: 803ca2b11b497bed
-  zh: 8b4071eb0e7783ef
-/deepseek-harness/citation:
-  en: 6704e9e5a8d49a91
-  zh: 85c9cdd8d56f8e9d
-/deepseek-harness/license:
+/dsh-enterprise-runtime:
+  en: 86c83dd1969359a7
+  zh: c38bafd83748add6
+/dsh-enterprise-runtime/why-this-project-exists:
+  en: 4e4e874638863157
+  zh: 884a0ca4ae4fb9a7
+/dsh-enterprise-runtime/architecture-overview:
+  en: 018495ced49af105
+  zh: 23038b41a02dd6b0
+/dsh-enterprise-runtime/measured-self-evaluated-benchmark-scorecard:
+  en: 84117abf993f78b1
+  zh: e300b581b08f0fc6
+/dsh-enterprise-runtime/package-map:
+  en: 13a44460e9975652
+  zh: 21b20da5cfcc942c
+/dsh-enterprise-runtime/quick-start-verification:
+  en: 845e8571b6befb77
+  zh: 3635224114870012
+/dsh-enterprise-runtime/quick-start-verification/1-prerequisites:
+  en: f5dc8b3ee80ca445
+  zh: 3d320ea768c87883
+/dsh-enterprise-runtime/quick-start-verification/2-provision-local-middleware-publish-nacos-config:
+  en: 750d2b32b92efeec
+  zh: 144676fc77d08398
+/dsh-enterprise-runtime/quick-start-verification/3-run-type-checks-lint-enterprise-test-suites:
+  en: f14db03d73ac56c1
+  zh: 4c333c095473d553
+/dsh-enterprise-runtime/quick-start-verification/4-run-full-slice-1-4-e2e-16-case-self-evaluating-benchmark:
+  en: 4d8db06b36c1359a
+  zh: 675baf9a2767583b
+/dsh-enterprise-runtime/upstream-deepseek-harness:
+  en: 193ed4ff5a9a7881
+  zh: 4530597f035cb885
+/dsh-enterprise-runtime/license:
   en: 926995344fc1c72b
-  zh: c92fab5abf85932f
+  zh: cfbe4bf576ab68f9
