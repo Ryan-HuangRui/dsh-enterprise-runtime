@@ -178,6 +178,7 @@ export async function createEnterpriseRuntime(
     ...(deployment.runtime.execution.maxStepsPerTurn === undefined
       ? {}
       : { maxStepsPerTurnOverride: deployment.runtime.execution.maxStepsPerTurn }),
+    patrolLeaseTtlMs: deployment.runtime.ha.leaseTtlMs,
     maxArtifactReadBytes: deployment.runtime.context.maxArtifactReadBytes,
     spillStore,
     mysqlPersistence,

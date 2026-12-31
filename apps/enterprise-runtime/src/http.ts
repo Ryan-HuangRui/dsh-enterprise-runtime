@@ -15,6 +15,7 @@ import {
   type PublicTelemetrySummary,
   type RuntimeEventDto,
 } from '@dsh-enterprise/core'
+import { buildRunPatrolInput, httpStatusForPatrolOutcome, runPatrolBodySchema } from './patrol-http.ts'
 
 /** Configuration for {@link EnterpriseHttpGateway}. */
 export interface EnterpriseHttpConfig {
@@ -61,28 +62,6 @@ const approvalDecisionBodySchema = z.object({
 
 const attachSessionBodySchema = z.object({
   reason: z.string().trim().max(500).default('Human SRE takeover'),
-}).strict()
-
-const runPatrolBodySchema = z.object({
-  storeId: nonEmpty,
-  serviceName: nonEmpty,
-  appVersion: nonEmpty,
-  probe: z.object({
-    healthy: z.boolean(),
-    errorCode: nonEmpty.optional(),
-    observedCount: z.number().int().min(0).optional(),
-    prompt: z.string().min(1).optional(),
-  }).strict(),
-  modelSelection: z.object({
-    routeRef: nonEmpty,
-    configVersion: nonEmpty,
-    model: nonEmpty,
-    reasoningEffort: z.enum(['low', 'medium', 'high']).optional(),
-  }).strict(),
-  mcpBindings: z.array(z.object({
-    serverRef: nonEmpty,
-    configVersion: nonEmpty,
-  }).strict()).optional(),
 }).strict()
 
 const writeOpsMemoryBodySchema = z.object({
@@ -248,28 +227,15 @@ export class EnterpriseHttpGateway {
 
       if (request.method === 'POST' && url.pathname === '/v1/patrols/run') {
         const body = await parseJsonBody(request, runPatrolBodySchema, this.config.maxRequestBodyBytes)
-        const outcome = await this.ctx.enterpriseCoordinator.runPatrol(tenant, {
-          storeId: body.storeId,
-          serviceName: body.serviceName,
-          appVersion: body.appVersion,
-          probe: {
-            healthy: body.probe.healthy,
-            ...(body.probe.errorCode === undefined ? {} : { errorCode: body.probe.errorCode }),
-            ...(body.probe.observedCount === undefined ? {} : { observedCount: body.probe.observedCount }),
-            ...(body.probe.prompt === undefined ? {} : { prompt: body.probe.prompt }),
-          },
-          modelSelection: {
-            routeRef: body.modelSelection.routeRef,
-            configVersion: body.modelSelection.configVersion,
-            model: body.modelSelection.model,
-            ...(body.modelSelection.reasoningEffort === undefined
-              ? {}
-              : { reasoningEffort: body.modelSelection.reasoningEffort }),
-          },
-          ...(body.mcpBindings === undefined ? {} : { mcpBindings: body.mcpBindings }),
-          requestId: reqId,
-        })
-        return jsonResponse(outcome, 200)
+        const patrolInput = buildRunPatrolInput(body, reqId, request.headers.get('idempotency-key'))
+        const outcome = await this.ctx.enterpriseCoordinator.runPatrol(tenant, patrolInput)
+        return jsonResponse(outcome, httpStatusForPatrolOutcome(outcome))
+      }
+
+      const patrolRunMatch = /^\/v1\/patrols\/runs\/([^/]+)$/u.exec(url.pathname)
+      if (request.method === 'GET' && patrolRunMatch?.[1] !== undefined) {
+        const patrolRun = await this.ctx.enterpriseCoordinator.getPatrolRun(tenant, decodeURIComponent(patrolRunMatch[1]))
+        return jsonResponse(patrolRun, 200)
       }
 
       if (request.method === 'GET' && url.pathname === '/v1/ops-memory') {

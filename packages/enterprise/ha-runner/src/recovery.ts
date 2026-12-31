@@ -63,7 +63,11 @@ export class HaRecoveryRunner extends Service {
     this.state.scanning = true
     let claimedCount = 0
     try {
-      const candidates = await this.ctx.enterpriseStore.listRecoverableTurns(this.cfg.maxRecoveryAttempts, 20)
+      const candidates = await this.ctx.enterpriseStore.listRecoverableTurns(
+        this.cfg.maxRecoveryAttempts,
+        20,
+        this.cfg.leaseTtlMs,
+      )
       for (const turn of candidates) {
         if (this.isStopped()) break
         const lease = await this.ctx.enterpriseLease.tryAcquire(turn.turnId)

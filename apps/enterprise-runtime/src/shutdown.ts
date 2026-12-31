@@ -17,7 +17,7 @@ export interface SigtermHost {
  */
 export async function drainAndDispose(
   app: EnterpriseRuntimeApp,
-  drainWaitMs = DEFAULT_DRAIN_WAIT_MS,
+  drainWaitMs: number = DEFAULT_DRAIN_WAIT_MS,
 ): Promise<void> {
   try {
     app.coordinator.beginDrain()
@@ -38,7 +38,7 @@ export async function drainAndDispose(
 export function installSigtermDrain(
   host: SigtermHost,
   app: EnterpriseRuntimeApp,
-  drainWaitMs = DEFAULT_DRAIN_WAIT_MS,
+  drainWaitMs: number = DEFAULT_DRAIN_WAIT_MS,
 ): { dispose(): void; task(): Promise<void> | undefined } {
   let shutdown: Promise<void> | undefined
   const onSigterm = (): void => {

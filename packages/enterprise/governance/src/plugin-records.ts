@@ -2,7 +2,7 @@
 
 import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
-import type { ApprovalDecisionKind, ToolRiskLevel } from '@dsh-enterprise/core'
+import type { ApprovalDecisionKind, PatrolReviewSubmission, ToolRiskLevel } from '@dsh-enterprise/core'
 
 /** Payload recorded in `ent_session_event` whenever a tool call is blocked by policy or guardrails. */
 export interface PolicyDeniedRecord {
@@ -94,7 +94,16 @@ export interface ModelFallbackRecord {
   readonly failureStatus: number | null
 }
 
-declare module '@deepseek-ai/dsh-session' {
+/** Payload recorded when a structured patrol review passes deterministic validation and is committed. */
+export interface PatrolReviewSubmittedRecord {
+  readonly turnId: string | null
+  readonly batchId: string
+  readonly overallVerdict: PatrolReviewSubmission['overallVerdict']
+  readonly itemCount: number
+  readonly review: PatrolReviewSubmission
+}
+
+declare module '@deepseek-ai/dsh-session/types' {
   interface PluginRecordMap {
     'plugin:enterprise/policy_denied': PolicyDeniedRecord
     'plugin:enterprise/output_redacted': OutputRedactedRecord
@@ -105,6 +114,7 @@ declare module '@deepseek-ai/dsh-session' {
     'plugin:enterprise/ha_turn_recovered': HaTurnRecoveredRecord
     'plugin:enterprise/tool_idempotency_hit': ToolIdempotencyHitRecord
     'plugin:enterprise/model_fallback': ModelFallbackRecord
+    'plugin:enterprise/patrol_review_submitted': PatrolReviewSubmittedRecord
   }
 }
 
@@ -158,4 +168,9 @@ export function recordToolIdempotencyHit(session: Session, data: ToolIdempotency
 /** Append an ignorable durable `plugin:enterprise/model_fallback` record to the session log. */
 export function recordModelFallback(session: Session, data: ModelFallbackRecord): SessionSeq {
   return appendPluginRecord(session, 'plugin:enterprise/model_fallback', data)
+}
+
+/** Append an ignorable durable `plugin:enterprise/patrol_review_submitted` record to the session log. */
+export function recordPatrolReviewSubmitted(session: Session, data: PatrolReviewSubmittedRecord): SessionSeq {
+  return appendPluginRecord(session, 'plugin:enterprise/patrol_review_submitted', data)
 }

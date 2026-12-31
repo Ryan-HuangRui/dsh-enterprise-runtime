@@ -69,6 +69,7 @@ export class MysqlSessionPersistence extends SessionPersistence {
   static inject = ['enterpriseMysql']
 
   private readonly writers = new Map<string, MysqlSessionHandle>()
+  private readonly closingWriters = new Map<string, Promise<void>>()
 
   constructor(ctx: Context) {
     super(ctx)
@@ -88,7 +89,10 @@ export class MysqlSessionPersistence extends SessionPersistence {
       })
     })
     ctx.effect(() => async () => {
-      await Promise.allSettled([...this.writers.values()].map(handle => handle.close()))
+      await Promise.allSettled([
+        ...[...this.writers.values()].map(handle => handle.close()),
+        ...this.closingWriters.values(),
+      ])
     }, 'enterprise-mysql-session-persistence: close active handles')
   }
 
@@ -97,11 +101,61 @@ export class MysqlSessionPersistence extends SessionPersistence {
   }
 
   /**
+   * Flush queued writes for a single session handle without touching or being disrupted by
+   * concurrent closes on unrelated sibling sessions.
+   */
+  async flushSession(sessionId: string): Promise<void> {
+    const handle = this.writers.get(sessionId)
+    if (handle !== undefined) {
+      await handle.flush()
+      return
+    }
+    const closing = this.closingWriters.get(sessionId)
+    if (closing !== undefined) {
+      await closing
+    }
+  }
+
+  /**
+   * Await full closure of any active or closing local write handle for `sessionId` (including flushing queued writes
+   * and clearing `ent_session.persistence_incarnation` in MySQL) so subsequent resume/attach never races.
+   */
+  async closeWriter(sessionId: string): Promise<void> {
+    const handle = this.writers.get(sessionId)
+    if (handle !== undefined) {
+      await handle.close()
+      return
+    }
+    const closing = this.closingWriters.get(sessionId)
+    if (closing !== undefined) {
+      await closing
+    }
+  }
+
+  /** Whether this persistence service currently holds an open or closing local write handle for `sessionId`. */
+  hasActiveWriter(sessionId: string): boolean {
+    return this.writers.has(sessionId) || this.closingWriters.has(sessionId)
+  }
+
+  /**
+   * Release a stale write-incarnation lock ONLY when no active turn owns the session (`active_turn_id IS NULL`).
+   * Used during fenced pre-turn patrol takeover so an active turn's live writer is never cleared blindly.
+   */
+  async reclaimIdleWriter(sessionId: string): Promise<boolean> {
+    if (this.hasActiveWriter(sessionId)) return false
+    const result = await this.db.execute(
+      'UPDATE ent_session SET persistence_incarnation = NULL, updated_at = ? WHERE session_id = ? AND active_turn_id IS NULL',
+      [new Date(), sessionId],
+    )
+    return result.affectedRows === 1
+  }
+
+  /**
    * Release a stale write-incarnation lock left behind by a `kill -9`'d peer replica.
    * Callers MUST already hold the Redis distributed Turn Lease before invoking this method.
    */
   async reclaimStaleWriter(sessionId: string): Promise<void> {
-    if (this.writers.has(sessionId)) return
+    if (this.hasActiveWriter(sessionId)) return
     await this.db.execute(
       'UPDATE ent_session SET persistence_incarnation = NULL, updated_at = ? WHERE session_id = ?',
       [new Date(), sessionId],
@@ -119,7 +173,7 @@ export class MysqlSessionPersistence extends SessionPersistence {
     if (!materialized.isSeeded && inheritedCount !== 0) {
       throw new Error(`unseeded session "${materialized.id}" must have inheritedEventCount 0`)
     }
-    if (this.writers.has(materialized.id)) {
+    if (this.hasActiveWriter(materialized.id)) {
       throw new SessionAlreadyExistsError(materialized.id)
     }
 
@@ -230,16 +284,12 @@ export class MysqlSessionPersistence extends SessionPersistence {
       }
     })
 
-    const handle = new MysqlSessionHandle(
-      this.db,
+    const handle = this.registerWriter(
       materialized,
       inheritedCount,
-      'write',
       incarnation,
       materializedSeed.length,
-      () => { this.writers.delete(materialized.id) },
     )
-    this.writers.set(materialized.id, handle)
     return handle
   }
 
@@ -249,7 +299,7 @@ export class MysqlSessionPersistence extends SessionPersistence {
     options?: SessionPersistenceOpenOptions,
   ): Promise<SessionHandle> {
     options?.signal?.throwIfAborted()
-    if (access === 'write' && this.writers.has(id)) {
+    if (access === 'write' && this.hasActiveWriter(id)) {
       throw new SessionAlreadyOwnedError(id)
     }
 
@@ -305,14 +355,36 @@ export class MysqlSessionPersistence extends SessionPersistence {
       }
     })
 
-    const handle = new MysqlSessionHandle(
-      this.db,
+    const handle = this.registerWriter(
       opened.header,
       opened.inheritedCount,
-      'write',
       incarnation,
       opened.nextSeq,
-      () => { this.writers.delete(id) },
+    )
+    return handle
+  }
+
+  private registerWriter(
+    header: SessionHeader,
+    inheritedCount: SessionLogOffset,
+    incarnation: string,
+    nextSeq: number,
+  ): MysqlSessionHandle {
+    const id = header.id
+    const handle = new MysqlSessionHandle(
+      this.db,
+      header,
+      inheritedCount,
+      'write',
+      incarnation,
+      nextSeq,
+      (closePromise) => {
+        if (this.writers.get(id) === handle) this.writers.delete(id)
+        this.closingWriters.set(id, closePromise)
+        void closePromise.finally(() => {
+          if (this.closingWriters.get(id) === closePromise) this.closingWriters.delete(id)
+        })
+      },
     )
     this.writers.set(id, handle)
     return handle
@@ -372,14 +444,14 @@ class MysqlSessionHandle implements SessionHandle {
     readonly access: SessionAccess,
     private readonly incarnation: string | undefined,
     initialNextSeq: number,
-    private readonly onRelease: () => void,
+    private readonly onClosing: (closePromise: Promise<void>) => void,
   ) {
     this.id = header.id
     this.#nextSeq = initialNextSeq
   }
 
   async read(
-    offset = 0,
+    offset: number = 0,
     length?: number,
     options?: SessionHandleReadOptions,
   ): Promise<SessionHandleReadResult> {
@@ -450,7 +522,12 @@ class MysqlSessionHandle implements SessionHandle {
   }
 
   close(): Promise<void> {
-    this.#closePromise ??= this.closeOnce()
+    if (this.#closePromise === undefined) {
+      this.#closePromise = this.closeOnce()
+      if (this.access === 'write') {
+        this.onClosing(this.#closePromise)
+      }
+    }
     return this.#closePromise
   }
 
@@ -473,7 +550,6 @@ class MysqlSessionHandle implements SessionHandle {
         } catch {
           // Pool may already be closing during shutdown; ownership cleanup is best-effort here.
         }
-        this.onRelease()
       }
     }
   }

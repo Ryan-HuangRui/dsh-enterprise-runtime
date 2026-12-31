@@ -165,6 +165,21 @@ sequenceDiagram
 - `ent_approval`：持久化 HITL 审批工单与决策审计
 - `ent_tool_idempotency`：副作用工具幂等账本
 - `ent_ops_memory`：带 `tenant_id`、`version_tag`、`expires_at`、`evidence_ref` 的结构化运维记忆
+- `ent_patrol_run`：巡检入口请求级幂等账本（由顺序迁移 `005_phase1_patrol_idempotency.sql` 与 `006_phase1_patrol_fencing_and_cs_scope.sql` 外部建表与升级），6 列范围键全部使用 `utf8mb4_bin` 精确区分大小写隔离 `(tenant_id, workspace_id, actor_subject, actor_principal_type, logical_task_key, idempotency_key)`，并通过单调递增的 `claim_epoch` 栅栏保护预留 `session_id` / `turn_id`、续租与终态结算
+
+### 4.6.1 巡检入口幂等、结构化复核与会话资源释放（Phase 1）
+- **入口持久化幂等（`POST /v1/patrols/run` & `GET /v1/patrols/runs/:patrolRunId`）**：
+  - 严格区分追踪标识 `X-Request-Id` 与幂等键 `Idempotency-Key`。`Idempotency-Key` 缺失时保持旧无键客户端兼容；携带时在 `ent_patrol_run` 中按精确大小写敏感的租户、工作区、主体、身份类型与逻辑任务（`logicalTaskKey`，默认 `patrol:run` 或 `patrol:review`）隔离，`request_hash` 覆盖全部有效业务输入并排除 `X-Request-Id`。
+  - 所有预留与写状态均受 `claim_epoch` 单调栅栏约束：在创建会话前先预留 `session_id`，在提交回合前先预留 `turn_id` 并在 `admitTurn` 事务内原子复核 `claim_epoch` 与未过期租约。租约过期被其他副本接管后，旧持有者的 `renewLease` / `bindSession` / `bindTurn` / `admitTurn` / 终态写入均因 `claim_epoch` 失效而拒绝，避免重复会话、重复模型调用、重复副作用或结果被覆盖；接管空闲 `PROVISIONING`/`ACTIVE` 会话仅在 `active_turn_id IS NULL` 时回收失效 `persistence_incarnation` 并完成激活。
+  - 对于可确定尚未执行的崩溃窗口（`PROVISIONING` 未激活、`bindTurn` 后未 `admitTurn`、`admitTurn` 为 `ACCEPTED` 未 `markTurnRunning`），旧持有者租约自然过期后允许通过同键接管或 HA 扫描安全恢复一次（同时保护仍持有效租约的活跃副本）；`abortUnstartedTurn` 仅在实际中止 `ACCEPTED` 行时才释放 `active_turn_id`，防止 `markTurnRunning` 回执丢失误清活跃占用；审批决策先校验并占配额再取租约与落库，配额不足返回 `429` 且保持审批 `PENDING` 可重试、不泄漏租约或配额。
+  - 同键异参返回 `409 IDEMPOTENCY_CONFLICT`；无 `review` 时的健康（`SKIPPED_HEALTHY`）与已知噪音（`SUPPRESSED_KNOWN_NOISE`）保持零会话、零模型调用且结果可重查；待审批返回 `202 WAITING_APPROVAL`，审批已决正在执行时转回 `IN_PROGRESS` 避免返回陈旧 `202`，审批过期时原子将工单置 `EXPIRED`、失败回合、释放 `active_turn_id` 并返回 `410 APPROVAL_EXPIRED`；回合已启动后发生等待失败或瞬时读错误时保持 `IN_PROGRESS` 待核（`409 IDEMPOTENCY_IN_FLIGHT`），不把未知执行结果永久写成失败，重查自动与持久化终态对账。
+- **通用可选结构化巡检复核模式**：
+  - 保持已有 `ops_patrol` 自由文本与人工接管追问能力不变；请求携带可选 `review`（`batchId`、`subjectKind`、`items` 及 `requireRecoveryBasisForVerdicts`）时，拒绝与 `probe.healthy=true` 组合（`400 INVALID_REQUEST`），且不走已知噪音静默短路，确保每项均产出经校验的逐票结论。
+  - 仅由服务端内部可信上下文（`__patrolReviewContext`）驱动 `submit_patrol_review`，忽略普通 `/chat` 与 `/chat/stream` 客户端 `metadata`，并在 HITL 审批与 HA 恢复时严格沿用原巡检主体冻结的权限，不继承审批者额外角色或范围。缺省 `scopeRef` 时严格匹配请求默认门店 `store:<storeId>`；单回合仅允许一次有效提交，提交成功后末步 Soft Wrap-Up 不再重复要求调用。
+  - 运行时按请求执行确定性校验：每项恰好出现一次（拒绝漏答、重复、未知项）、`authorizedScope` 与授权及项级/默认范围一致、每项含非空证据与影响、触发恢复/升级结论的项必须含非空 `recoveryBasis`。校验不通过、未提交、模型失败或 `WAITING_APPROVAL` 均不返回 `200` 成功；通过校验的结果经 HTTP 返回、写入 `ent_turn.final_result`、`ent_patrol_run.outcome_json` 及 `plugin:enterprise/patrol_review_submitted` 会话事件，人工 Attach 后可直接自由文本追问。业务规则与专有字段留在调用适配层及可选 `metadata`/`details` 中。
+- **巡检会话资源释放**：
+  - `MysqlSessionPersistence` 提供按会话隔离的 `flushSession(sessionId)` 并将关闭中的写句柄移出活跃表，确保并发关闭不向其他无关会话抛出 `SessionHandleClosedError`；`closeWriter(sessionId)` 同步等待队列落盘并清理 `persistence_incarnation`。
+  - `EnterpriseExecutionCoordinator` 按 `sessionId` 串行化挂载、Attach、审批恢复、HA 续跑、释放与优雅关闭，且在回合结束/HITL 挂起时**先按对象实例驱逐空闲句柄，再释放 Redis 租约与配额**，避免延迟 `releaseQuota` 误删已恢复的新活跃会话；异常路径按本地实际创建的会话清理 `AgentHandle`、MCP 与 writer。授权人员可随时经 MySQL 重载接管追问，跨租户/工作区返回 `403`，历史副作用不重放。
 
 ### 4.7 六条不可妥协的架构不变量
 1. **Zero-Secret-in-Context**：密钥仅存在于 Nacos 进程内存与出站 Header，绝不落盘、入模或出现在日志/API 响应中。
@@ -184,7 +199,7 @@ dsh-enterprise-runtime/
 │   └── architecture.md              # 本架构设计蓝图
 ├── packages/enterprise/             # 所有自研企业能力（@dsh-enterprise/*）
 │   ├── core/                        # TenantContext, AuthProvider Seam (JWT), ProfileRegistry
-│   ├── store-mysql/                 # SessionPersistence MySQL 实现 + 6 张核心表 SQL/DAO
+│   ├── store-mysql/                 # SessionPersistence MySQL 实现 + 7 张核心表 SQL/DAO（含 ent_patrol_run）
 │   ├── catalog-nacos/               # Nacos 3 客户端 + 多模型/多 MCP 联邦 + 版本冻结
 │   ├── governance/                  # ToolPolicyEngine, 参数护栏, HITL 挂起恢复, 脱敏, 配额
 │   ├── context-redis/               # RedisSpillStore (SpillStore Seam) + read_artifact 工具

@@ -95,7 +95,7 @@ export class RedisTurnLeaseManager extends Service {
     turnId: string,
     overrideTtlMs?: number,
     overrideHeartbeatMs?: number,
-    autoRenew = true,
+    autoRenew: boolean = true,
   ): Promise<ActiveTurnLease | undefined> {
     if (this.state.closed) return undefined
     const ttlMs = overrideTtlMs ?? this.cfg.leaseTtlMs

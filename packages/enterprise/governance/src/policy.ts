@@ -2,7 +2,7 @@
 
 import { createHash } from 'node:crypto'
 import type { EnterpriseGovernanceConfig, EnterpriseToolPolicyRule } from '@dsh-enterprise/catalog-nacos'
-import type { ProfileSpec, TenantContext, ToolRiskLevel } from '@dsh-enterprise/core'
+import { PATROL_REVIEW_TOOL_NAME, type ProfileSpec, type TenantContext, type ToolRiskLevel } from '@dsh-enterprise/core'
 
 /** Resolved risk classification and approval requirement for one tool name. */
 export interface ResolvedToolPolicy {
@@ -75,11 +75,14 @@ export function classifyToolRisk(toolName: string, config: EnterpriseGovernanceC
 export function evaluateToolGuardrails(input: ToolGuardrailInput): GuardrailEvaluation {
   const { toolName, args, tenant, profile, config } = input
 
-  // Profile-owned structured output tools (e.g. submit_eval_result) are always read-equivalent and allowed.
-  if (profile.output.mode === 'structured_tool' && toolName === profile.output.toolName) {
+  // Profile-owned and patrol structured output tools are always read-equivalent and allowed.
+  if (
+    (profile.output.mode === 'structured_tool' && toolName === profile.output.toolName)
+    || (profile.id === 'ops_patrol' && toolName === PATROL_REVIEW_TOOL_NAME)
+  ) {
     return {
       allowed: true,
-      policy: { risk: 'READ', requireApproval: false, allowedRoles: undefined, reason: 'Profile structured output tool' },
+      policy: { risk: 'READ', requireApproval: false, allowedRoles: undefined, reason: 'Structured output tool' },
     }
   }
 

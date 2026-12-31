@@ -261,7 +261,7 @@ export class OpsMemoryService extends Service {
   async listMemory(
     actor: TenantContext,
     status?: OpsMemoryStatus,
-    limit = 50,
+    limit: number = 50,
   ): Promise<readonly EnterpriseOpsMemoryRecord[]> {
     return await this.ctx.enterpriseStore.listOpsMemory(actor.tenantId, actor.workspaceId, status, limit)
   }

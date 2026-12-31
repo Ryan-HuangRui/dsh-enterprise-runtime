@@ -5,6 +5,7 @@ import { Context, Service } from '@deepseek-ai/cordis'
 import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
 import {
   EnterpriseError,
+  projectPersistedEventData,
   type ApprovalDecisionKind,
   type ApprovalStatus,
   type EnterpriseApprovalRecord,
@@ -23,8 +24,9 @@ import {
   type ToolIdempotencyStatus,
   type TurnResult,
 } from '@dsh-enterprise/core'
-import type { RowDataPacket } from 'mysql2/promise'
+import type { PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
 import type { EnterpriseMysql } from './mysql.ts'
+import { MysqlPatrolRunStore } from './patrol-runs.ts'
 
 /** Input for reserving a new enterprise session before Agent setup runs. */
 export interface ReserveSessionInput {
@@ -59,12 +61,18 @@ export type ClaimToolIdempotencyOutcome =
 
 /** Input for admitting an idempotent turn onto an active session. */
 export interface AdmitTurnInput {
+  readonly turnId?: string
   readonly sessionId: string
   readonly tenantId: string
   readonly idempotencyKey: string
   readonly requestId: string
   readonly inputMessageId: string
   readonly inputPayload: Readonly<Record<string, unknown>>
+  /** Optional patrol claim fencing verified atomically inside the admission transaction. */
+  readonly patrolFencing?: {
+    readonly patrolRunId: string
+    readonly claimEpoch: number
+  }
 }
 
 /** Input for atomically creating a HITL approval ticket and suspending its turn. */
@@ -243,8 +251,16 @@ declare module '@deepseek-ai/cordis' {
 export class MysqlEnterpriseStore extends Service {
   static inject = ['enterpriseMysql']
 
+  private patrolRunsCache: MysqlPatrolRunStore | undefined
+
   constructor(ctx: Context) {
     super(ctx, 'enterpriseStore')
+  }
+
+  /** Durable patrol request idempotency ledger (`ent_patrol_run`). */
+  get patrolRuns(): MysqlPatrolRunStore {
+    this.patrolRunsCache ??= new MysqlPatrolRunStore(this.db)
+    return this.patrolRunsCache
   }
 
   private get db(): EnterpriseMysql {
@@ -342,7 +358,7 @@ export class MysqlEnterpriseStore extends Service {
   }
 
   /** List sessions owned by one tenant and workspace ordered newest-first. */
-  async listSessions(tenantId: string, workspaceId: string, limit = 50): Promise<readonly EnterpriseSessionRecord[]> {
+  async listSessions(tenantId: string, workspaceId: string, limit: number = 50): Promise<readonly EnterpriseSessionRecord[]> {
     const rows = await this.db.query<EnterpriseSessionRow[]>(
       `SELECT session_id, tenant_id, workspace_id, owner_subject, principal_type,
               profile_id, profile_version, status, active_turn_id, next_sequence,
@@ -407,8 +423,36 @@ export class MysqlEnterpriseStore extends Service {
         throw new EnterpriseError('SESSION_BUSY', 'Session already has an active turn in progress', true)
       }
 
-      const turnId = `trn_${randomUUID()}`
+      const turnId = input.turnId ?? `trn_${randomUUID()}`
       const now = new Date()
+      if (input.patrolFencing !== undefined) {
+        const [prRows] = await conn.query<Array<RowDataPacket & {
+          status: string
+          claim_epoch: number | string
+          lease_expires_at: Date | string | null
+          turn_id: string | null
+        }>>(
+          'SELECT status, claim_epoch, lease_expires_at, turn_id FROM ent_patrol_run WHERE patrol_run_id = ? FOR UPDATE',
+          [input.patrolFencing.patrolRunId],
+        )
+        const pr = prRows[0]
+        const leaseExpiry = pr?.lease_expires_at === null || pr?.lease_expires_at === undefined
+          ? null
+          : (pr.lease_expires_at instanceof Date ? pr.lease_expires_at : new Date(pr.lease_expires_at))
+        const stillOwned = pr !== undefined
+          && pr.status === 'IN_PROGRESS'
+          && Number(pr.claim_epoch) === input.patrolFencing.claimEpoch
+          && (pr.turn_id === null || pr.turn_id === turnId)
+          && (leaseExpiry === null || leaseExpiry.getTime() > now.getTime())
+        if (!stillOwned) {
+          throw new EnterpriseError(
+            'IDEMPOTENCY_IN_FLIGHT',
+            'Patrol claim ownership was superseded before turn admission',
+            true,
+            { fencingLost: true, patrolRunId: input.patrolFencing.patrolRunId },
+          )
+        }
+      }
       await conn.execute(
         `INSERT INTO ent_turn (
           turn_id, session_id, tenant_id, idempotency_key, request_hash, request_id,
@@ -437,43 +481,81 @@ export class MysqlEnterpriseStore extends Service {
     })
   }
 
-  /** Mark an admitted turn as `RUNNING` with its starting session event sequence and owning replica. */
-  async markTurnRunning(turnId: string, eventStartSequence: number, ownerReplicaId?: string): Promise<void> {
-    await this.db.execute(
+  /**
+   * Mark an admitted turn as `RUNNING` with its starting session event sequence and owning replica.
+   * When `requireAccepted` is true, enforces an atomic `ACCEPTED -> RUNNING` transition and returns `false`
+   * if another replica already claimed or transitioned the turn.
+   */
+  async markTurnRunning(
+    turnId: string,
+    eventStartSequence: number,
+    ownerReplicaId?: string,
+    options?: { readonly requireAccepted?: boolean },
+  ): Promise<boolean> {
+    const statusClause = options?.requireAccepted === true
+      ? "status = 'ACCEPTED'"
+      : "status IN ('ACCEPTED', 'RUNNING')"
+    const result = await this.db.execute(
       `UPDATE ent_turn
        SET status = 'RUNNING',
            started_at = COALESCE(started_at, ?),
            event_start_sequence = COALESCE(event_start_sequence, ?),
            owner_replica_id = COALESCE(?, owner_replica_id)
-       WHERE turn_id = ?`,
+       WHERE turn_id = ? AND ${statusClause}`,
       [new Date(), eventStartSequence, ownerReplicaId ?? null, turnId],
     )
+    return result.affectedRows === 1
   }
 
-  /** List `RUNNING` turns eligible for cross-replica HA lease recovery. */
-  async listRecoverableTurns(maxRecoveryAttempts: number, limit = 50): Promise<readonly EnterpriseTurnRecord[]> {
+  /**
+   * List turns eligible for cross-replica HA lease recovery.
+   * Covers `RUNNING` turns and, when `acceptedGraceMs` is provided, orphaned `ACCEPTED` turns
+   * whose creation age exceeds `acceptedGraceMs` (crashed between `admitTurn` and `markTurnRunning`).
+   */
+  async listRecoverableTurns(
+    maxRecoveryAttempts: number,
+    limit: number = 50,
+    acceptedGraceMs?: number,
+  ): Promise<readonly EnterpriseTurnRecord[]> {
     const capped = Math.max(1, Math.min(200, limit))
-    const rows = await this.db.query<EnterpriseTurnRow[]>(
-      `SELECT * FROM ent_turn
-       WHERE status = 'RUNNING' AND recovery_attempts < ?
-       ORDER BY started_at ASC, created_at ASC
-       LIMIT ?`,
-      [maxRecoveryAttempts, capped],
-    )
+    const rows = acceptedGraceMs === undefined
+      ? await this.db.query<EnterpriseTurnRow[]>(
+        `SELECT * FROM ent_turn
+         WHERE status = 'RUNNING' AND recovery_attempts < ?
+         ORDER BY started_at ASC, created_at ASC
+         LIMIT ?`,
+        [maxRecoveryAttempts, capped],
+      )
+      : await this.db.query<EnterpriseTurnRow[]>(
+        `SELECT * FROM ent_turn
+         WHERE (status = 'RUNNING' OR (status = 'ACCEPTED' AND created_at <= ?))
+           AND recovery_attempts < ?
+         ORDER BY COALESCE(started_at, created_at) ASC, created_at ASC
+         LIMIT ?`,
+        [new Date(Date.now() - Math.max(0, acceptedGraceMs)), maxRecoveryAttempts, capped],
+      )
     return rows.map(mapTurnRow)
   }
 
-  /** Record that `newOwnerReplicaId` claimed recovery ownership of an orphaned turn. */
+  /**
+   * Atomically claim recovery ownership of an orphaned `ACCEPTED` or `RUNNING` turn for `newOwnerReplicaId`.
+   * Throws `SESSION_BUSY` if the turn is no longer in a recoverable state.
+   */
   async markTurnRecovered(turnId: string, newOwnerReplicaId: string): Promise<EnterpriseTurnRecord> {
     const now = new Date()
-    await this.db.execute(
+    const result = await this.db.execute(
       `UPDATE ent_turn
-       SET owner_replica_id = ?,
+       SET status = 'RUNNING',
+           started_at = COALESCE(started_at, ?),
+           owner_replica_id = ?,
            recovery_attempts = recovery_attempts + 1,
            last_recovered_at = ?
-       WHERE turn_id = ? AND status = 'RUNNING'`,
-      [newOwnerReplicaId, now, turnId],
+       WHERE turn_id = ? AND status IN ('ACCEPTED', 'RUNNING')`,
+      [now, newOwnerReplicaId, now, turnId],
     )
+    if (result.affectedRows !== 1) {
+      throw new EnterpriseError('SESSION_BUSY', 'Turn is no longer in a recoverable state', true)
+    }
     const updated = await this.getTurn(turnId)
     if (updated === undefined) throw new EnterpriseError('TURN_NOT_FOUND', 'Turn not found', false)
     return updated
@@ -516,6 +598,46 @@ export class MysqlEnterpriseStore extends Service {
       const row = rows[0]
       if (row === undefined) throw new EnterpriseError('TURN_NOT_FOUND', 'Turn not found', false)
       return mapTurnRow(row)
+    })
+  }
+
+  /**
+   * Atomically abort an unstarted `ACCEPTED` turn and release `ent_session.active_turn_id`
+   * ONLY when the turn was still in `ACCEPTED` and transitioned to `FAILED`.
+   * If `markTurnRunning` already committed before a lost DB ack, leaves `active_turn_id` intact
+   * and returns `false` so session-turn mutual exclusion is preserved.
+   */
+  async abortUnstartedTurn(sessionId: string, turnId: string, error: EnterpriseErrorDetail): Promise<boolean> {
+    const now = new Date()
+    const failedResult: TurnResult = {
+      sessionId,
+      turnId,
+      status: 'FAILED',
+      output: { finalMessage: '', structuredOutput: null },
+      evidence: {
+        requestId: '',
+        eventsFromSeq: null,
+        eventsToSeq: null,
+        toolCalls: [],
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      },
+      error,
+      startedAt: now.toISOString(),
+      completedAt: now.toISOString(),
+    }
+    return await this.db.transaction(async (conn) => {
+      const [turnUpdate] = await conn.execute<ResultSetHeader>(
+        `UPDATE ent_turn
+         SET status = 'FAILED', final_result = ?, error_code = ?, error_detail = ?, completed_at = ?
+         WHERE turn_id = ? AND status = 'ACCEPTED'`,
+        [JSON.stringify(failedResult), error.code, JSON.stringify(error), now, turnId],
+      )
+      if (turnUpdate.affectedRows !== 1) return false
+      await conn.execute(
+        'UPDATE ent_session SET active_turn_id = NULL, updated_at = ? WHERE session_id = ? AND active_turn_id = ?',
+        [now, sessionId, turnId],
+      )
+      return true
     })
   }
 
@@ -599,7 +721,7 @@ export class MysqlEnterpriseStore extends Service {
     tenantId: string,
     workspaceId: string,
     status?: ApprovalStatus,
-    limit = 50,
+    limit: number = 50,
   ): Promise<readonly EnterpriseApprovalRecord[]> {
     const cappedLimit = Math.max(1, Math.min(200, limit))
     const rows = status === undefined
@@ -646,10 +768,7 @@ export class MysqlEnterpriseStore extends Service {
       }
       const expiresAt = row.expires_at instanceof Date ? row.expires_at : new Date(row.expires_at)
       if (expiresAt.getTime() <= now.getTime()) {
-        await conn.execute(
-          "UPDATE ent_approval SET status = 'EXPIRED', updated_at = ? WHERE approval_id = ?",
-          [now, input.approvalId],
-        )
+        await expireApprovalInTx(conn, row, now)
         return { kind: 'expired' }
       }
 
@@ -678,6 +797,27 @@ export class MysqlEnterpriseStore extends Service {
       throw new EnterpriseError('APPROVAL_EXPIRED', 'Approval ticket has expired', false)
     }
     return outcome.record
+  }
+
+  /**
+   * Atomically expire a timed-out `PENDING` approval, fail its suspended `WAITING_APPROVAL` turn
+   * with `APPROVAL_EXPIRED`, and release `ent_session.active_turn_id`.
+   */
+  async expirePendingApproval(approvalId: string): Promise<EnterpriseApprovalRecord | undefined> {
+    const now = new Date()
+    await this.db.transaction(async (conn) => {
+      const [rows] = await conn.query<EnterpriseApprovalRow[]>(
+        'SELECT * FROM ent_approval WHERE approval_id = ? FOR UPDATE',
+        [approvalId],
+      )
+      const row = rows[0]
+      if (row === undefined) return
+      const expiresAt = row.expires_at instanceof Date ? row.expires_at : new Date(row.expires_at)
+      if (row.status === 'EXPIRED' || (row.status === 'PENDING' && expiresAt.getTime() <= now.getTime())) {
+        await expireApprovalInTx(conn, row, now)
+      }
+    })
+    return await this.getApproval(approvalId)
   }
 
   /** Record sanitized execution output once an `APPROVED` tool call has run. */
@@ -789,7 +929,7 @@ export class MysqlEnterpriseStore extends Service {
     tenantId: string,
     workspaceId: string,
     status?: OpsMemoryStatus,
-    limit = 50,
+    limit: number = 50,
   ): Promise<readonly EnterpriseOpsMemoryRecord[]> {
     const capped = Math.max(1, Math.min(200, limit))
     const rows = status === undefined
@@ -888,7 +1028,7 @@ export class MysqlEnterpriseStore extends Service {
   }
 
   /** Read paginated persisted events strictly after `afterSequence` (pass `-1` to start from sequence `0`). */
-  async readEvents(sessionId: string, afterSequence: number, limit = 200): Promise<readonly RuntimeEventDto[]> {
+  async readEvents(sessionId: string, afterSequence: number, limit: number = 200): Promise<readonly RuntimeEventDto[]> {
     const rows = await this.db.query<EnterpriseEventRow[]>(
       `SELECT session_id, sequence, turn_id, event_type, event_time, event_json
        FROM ent_session_event
@@ -897,20 +1037,35 @@ export class MysqlEnterpriseStore extends Service {
        LIMIT ?`,
       [sessionId, afterSequence, Math.max(1, Math.min(1000, limit))],
     )
-    return rows.map((row) => {
-      const parsed = JSON.parse(row.event_json) as { data?: unknown }
-      const data = typeof parsed.data === 'object' && parsed.data !== null
-        ? (parsed.data as Record<string, unknown>)
-        : {}
-      return {
-        sessionId: row.session_id,
-        turnId: row.turn_id,
-        sequence: Number(row.sequence),
-        type: row.event_type,
-        time: toIso(row.event_time),
-        data,
-      }
-    })
+    return rows.map(projectPersistedEventRow)
+  }
+}
+
+/**
+ * Project one raw `ent_session_event` database row into a {@link RuntimeEventDto},
+ * applying consistent `tool/result` status/isError projection.
+ * @param row - persisted `ent_session_event` column projection.
+ * @returns normalized {@link RuntimeEventDto} returned by `GET /v1/sessions/:id/events` and SSE replay.
+ */
+export function projectPersistedEventRow(row: {
+  readonly session_id: string
+  readonly sequence: number | string
+  readonly turn_id: string | null
+  readonly event_type: string
+  readonly event_time: Date | string
+  readonly event_json: string
+}): RuntimeEventDto {
+  const parsed = JSON.parse(row.event_json) as { data?: unknown }
+  const rawData = typeof parsed.data === 'object' && parsed.data !== null
+    ? (parsed.data as Record<string, unknown>)
+    : {}
+  return {
+    sessionId: row.session_id,
+    turnId: row.turn_id,
+    sequence: Number(row.sequence),
+    type: row.event_type,
+    time: toIso(row.event_time),
+    data: projectPersistedEventData(row.event_type, rawData),
   }
 }
 
@@ -1052,4 +1207,42 @@ function toIso(value: Date | string): string {
 
 function hashJson(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex')
+}
+
+async function expireApprovalInTx(
+  conn: PoolConnection,
+  row: EnterpriseApprovalRow,
+  now: Date,
+): Promise<void> {
+  const errDetail = new EnterpriseError('APPROVAL_EXPIRED', 'Approval ticket has expired', false).toDetail()
+  const failedResult: TurnResult = {
+    sessionId: row.session_id,
+    turnId: row.turn_id,
+    status: 'FAILED',
+    output: { finalMessage: '', structuredOutput: null },
+    evidence: {
+      requestId: '',
+      eventsFromSeq: null,
+      eventsToSeq: null,
+      toolCalls: [],
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+    },
+    error: errDetail,
+    startedAt: toIso(row.created_at),
+    completedAt: now.toISOString(),
+  }
+  await conn.execute(
+    "UPDATE ent_approval SET status = 'EXPIRED', updated_at = ? WHERE approval_id = ? AND status = 'PENDING'",
+    [now, row.approval_id],
+  )
+  await conn.execute(
+    `UPDATE ent_turn
+     SET status = 'FAILED', final_result = ?, error_code = ?, error_detail = ?, completed_at = ?, pending_approval_id = NULL
+     WHERE turn_id = ? AND status = 'WAITING_APPROVAL'`,
+    [JSON.stringify(failedResult), errDetail.code, JSON.stringify(errDetail), now, row.turn_id],
+  )
+  await conn.execute(
+    'UPDATE ent_session SET active_turn_id = NULL, updated_at = ? WHERE session_id = ? AND active_turn_id = ?',
+    [now, row.session_id, row.turn_id],
+  )
 }

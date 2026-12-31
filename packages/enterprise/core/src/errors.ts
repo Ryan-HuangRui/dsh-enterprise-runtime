@@ -33,6 +33,8 @@ export type EnterpriseErrorCode =
   | 'SKILL_NOT_FOUND'
   | 'FORBIDDEN_SKILL_REFERENCE'
   | 'IDEMPOTENCY_IN_FLIGHT'
+  | 'PATROL_RUN_NOT_FOUND'
+  | 'PATROL_REVIEW_INVALID'
   | 'MODEL_UPSTREAM_ERROR'
   | 'RUNTIME_INTERNAL_ERROR'
 
@@ -68,6 +70,8 @@ const STATUS_BY_CODE: Readonly<Record<EnterpriseErrorCode, number>> = {
   SKILL_NOT_FOUND: 404,
   FORBIDDEN_SKILL_REFERENCE: 403,
   IDEMPOTENCY_IN_FLIGHT: 409,
+  PATROL_RUN_NOT_FOUND: 404,
+  PATROL_REVIEW_INVALID: 422,
   MODEL_UPSTREAM_ERROR: 502,
   RUNTIME_INTERNAL_ERROR: 500,
 }
@@ -90,7 +94,7 @@ export class EnterpriseError extends Error {
   constructor(
     code: EnterpriseErrorCode,
     message: string,
-    retryable = false,
+    retryable: boolean = false,
     details?: Readonly<Record<string, unknown>>,
   ) {
     super(message)

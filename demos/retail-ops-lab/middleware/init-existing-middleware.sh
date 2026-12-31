@@ -33,6 +33,12 @@ docker exec -i "${CONTAINER}" mysql -u root -p"${MYSQL_ROOT_PASSWORD}" "${MYSQL_
   < "${REPO_ROOT}/packages/enterprise/store-mysql/resources/migrations/004_slice4_ha_idempotency.sql"
 
 docker exec -i "${CONTAINER}" mysql -u root -p"${MYSQL_ROOT_PASSWORD}" "${MYSQL_DB}" \
+  < "${REPO_ROOT}/packages/enterprise/store-mysql/resources/migrations/005_phase1_patrol_idempotency.sql"
+
+docker exec -i "${CONTAINER}" mysql -u root -p"${MYSQL_ROOT_PASSWORD}" "${MYSQL_DB}" \
+  < "${REPO_ROOT}/packages/enterprise/store-mysql/resources/migrations/006_phase1_patrol_fencing_and_cs_scope.sql"
+
+docker exec -i "${CONTAINER}" mysql -u root -p"${MYSQL_ROOT_PASSWORD}" "${MYSQL_DB}" \
   < "${REPO_ROOT}/demos/retail-ops-lab/middleware/mysql-init/02-dml-grants.sql"
 
 echo "[2/3] Verifying DML-only grants and tables..."

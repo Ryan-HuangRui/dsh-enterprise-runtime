@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { Context } from '@deepseek-ai/cordis'
-import { SESSION_FORMAT_VERSION, SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, SessionId, SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { FrozenSessionSnapshot, TenantContext } from '@dsh-enterprise/core'
 import { EnterpriseMysql, MysqlEnterpriseStore, MysqlSessionPersistence } from '@dsh-enterprise/store-mysql'
@@ -89,7 +89,7 @@ describe('@dsh-enterprise/ops-memory (Write Gate + 3-way Break-Glass + Redis Coo
       createdAt: Date.now(),
       isSeeded: false,
     })
-    const ev: SessionEvent = { type: 'turn/start', seq: 0, time: Date.now(), data: { turn: 1 } }
+    const ev: SessionEvent = { type: 'turn/start', seq: SessionSeq(0), time: Date.now(), data: { turn: 1 } }
     await handle.append([ev])
     await handle.close()
 

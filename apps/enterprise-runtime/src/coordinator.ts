@@ -11,14 +11,18 @@ import { createReadArtifactTool, type RedisSpillStore } from '@dsh-enterprise/co
 import {
   assertTenantAccess,
   EnterpriseError,
+  PATROL_REVIEW_TOOL_NAME,
+  resolveToolResultStatus,
   type ApprovalDecisionKind,
   type ApprovalStatus,
   type EnterpriseApprovalRecord,
+  type EnterprisePatrolRunRecord,
   type EnterpriseSessionRecord,
   type EnterpriseTurnRecord,
   type FrozenSessionSnapshot,
   type McpBindingSelection,
   type ModelSelection,
+  type RunPatrolOutcome,
   type RuntimeEventDto,
   type TenantContext,
   type TurnResult,
@@ -38,9 +42,24 @@ import type { ActiveTurnLease } from '@dsh-enterprise/ha-runner'
 import type {} from '@dsh-enterprise/ops-memory'
 import { createRunSandboxPythonTool } from '@dsh-enterprise/sandbox-docker'
 import type { MysqlSessionPersistence } from '@dsh-enterprise/store-mysql'
+import {
+  createPatrolReviewTool,
+  EnterprisePatrolRunner,
+  extractServerPatrolReviewContext,
+  reconstructPatrolReviewActor,
+  verifyPatrolReviewCompletion,
+  type PatrolReviewTurnState,
+  type RunPatrolInput,
+  type ServerPatrolReviewContext,
+} from './patrol-service.ts'
+import { SessionLockQueue, waitWithTimeout } from './session-locks.ts'
+
+export type { RunPatrolInput, RunPatrolOutcome }
 
 /** Request payload for creating one tenant-owned enterprise session. */
 export interface CreateSessionInput {
+  /** Optional server-reserved session identifier (used by fenced patrol runs). */
+  readonly sessionId?: string
   readonly profile: string
   readonly modelSelection: ModelSelection
   readonly mcpBindings?: readonly McpBindingSelection[]
@@ -50,11 +69,20 @@ export interface CreateSessionInput {
 
 /** Request payload for submitting one idempotent turn. */
 export interface SubmitTurnInput {
+  /** Optional server-reserved turn identifier (used by fenced patrol runs). */
+  readonly turnId?: string
   readonly requestId: string
   readonly idempotencyKey: string
   readonly messageId: string
   readonly content: string
   readonly metadata?: Readonly<Record<string, unknown>>
+  /** Trusted server-owned structured patrol review context (never set from client HTTP metadata). */
+  readonly serverPatrolReview?: ServerPatrolReviewContext
+  /** Optional patrol claim fencing verified atomically inside `admitTurn`. */
+  readonly patrolFencing?: {
+    readonly patrolRunId: string
+    readonly claimEpoch: number
+  }
 }
 
 /** Request payload for approving or rejecting a pending HITL approval ticket. */
@@ -76,32 +104,6 @@ export interface DecideApprovalOutcome {
   readonly status: 'COMPLETED' | 'FAILED' | 'CANCELLED' | 'RUNNING' | 'WAITING_APPROVAL'
 }
 
-/** Deterministic probe payload submitted by an automated patrol trigger (`POST /v1/patrols/run`). */
-export interface RunPatrolInput {
-  readonly storeId: string
-  readonly serviceName: string
-  readonly appVersion: string
-  readonly probe: {
-    readonly healthy: boolean
-    readonly errorCode?: string
-    readonly observedCount?: number
-    readonly prompt?: string
-  }
-  readonly modelSelection: ModelSelection
-  readonly mcpBindings?: readonly McpBindingSelection[]
-  readonly requestId: string
-}
-
-/** Outcome of a probe-first patrol evaluation (0 LLM tokens when healthy or suppressed). */
-export interface RunPatrolOutcome {
-  readonly action: 'SKIPPED_HEALTHY' | 'SUPPRESSED_KNOWN_NOISE' | 'ESCALATED_TO_AGENT'
-  readonly llmTokensUsed: number
-  readonly breakGlassReason: string | null
-  readonly memoryId: string | null
-  readonly sessionId: string | null
-  readonly turn: TurnResult | null
-}
-
 /** Live stream observer registered by an SSE connection. */
 export type TurnEventListener = (event: RuntimeEventDto) => void
 
@@ -110,8 +112,12 @@ interface LiveSessionState {
   readonly handle: AgentHandle
   readonly agentCtx: Context
   readonly mcpBinding: FrozenMcpFederationBinding
+  readonly releaseWhenIdle: boolean
   activeTenant: TenantContext
+  activeRefs: number
   structuredOutput: Readonly<Record<string, unknown>> | null
+  activePatrolReview: ServerPatrolReviewContext | null
+  readonly patrolReviewState: PatrolReviewTurnState
   currentTurnId: string | null
 }
 
@@ -126,6 +132,8 @@ interface ActiveTurnTracker {
   readonly toolCallMeta: Map<string, { readonly name: string; readonly args: Readonly<Record<string, unknown>> }>
   readonly releaseQuota: () => Promise<void>
   readonly lease: ActiveTurnLease | undefined
+  readonly serverPatrolReview: ServerPatrolReviewContext | null
+  disposeTurnTools: (() => void) | undefined
   pendingApproval: EnterpriseApprovalRecord | null
   finalMessage: string
   usage: TurnUsageSummary
@@ -156,11 +164,13 @@ export class EnterpriseExecutionCoordinator extends Service {
   ]
 
   private readonly sessions = new Map<string, LiveSessionState>()
+  private readonly sessionLocks = new SessionLockQueue()
   private readonly activeTurns = new Map<string, ActiveTurnTracker>()
   private readonly listeners = new Map<string, Set<TurnEventListener>>()
   private readonly inflightMutations = new Set<Promise<unknown>>()
   private readonly idleWaiters = new Set<() => void>()
   private readonly state = { draining: false }
+  private readonly patrolRunner: EnterprisePatrolRunner
 
   constructor(
     ctx: Context,
@@ -168,12 +178,32 @@ export class EnterpriseExecutionCoordinator extends Service {
       readonly replicaId: string
       readonly maxActiveTurns: number
       readonly maxStepsPerTurnOverride?: number
+      readonly patrolLeaseTtlMs?: number
       readonly maxArtifactReadBytes: number
       readonly spillStore: RedisSpillStore | undefined
       readonly mysqlPersistence: MysqlSessionPersistence
     },
   ) {
     super(ctx, 'enterpriseCoordinator')
+    this.patrolRunner = new EnterprisePatrolRunner(ctx, {
+      replicaId: config.replicaId,
+      leaseTtlMs: config.patrolLeaseTtlMs ?? 15_000,
+      assertAccepting: () => { this.assertAccepting() },
+      trackMutation: fn => this.trackMutation(fn),
+      createSession: (tenant, input) => this.createSession(tenant, input),
+      reclaimIdlePatrolWriter: sessionId => this.sessionLocks.run(sessionId, async () => {
+        return await this.config.mysqlPersistence.reclaimIdleWriter(sessionId)
+      }),
+      recordBreakGlass: (sessionId, payload) => {
+        const live = this.sessions.get(sessionId)
+        if (live !== undefined) {
+          recordPatrolBreakGlass(live.handle.agent.session, payload)
+        }
+      },
+      submitPatrolTurn: (tenant, sessionId, input) => this.submitTurn(tenant, sessionId, input),
+      recoverAcceptedPatrolTurn: (turn, lease) => this.trackMutation(() => this.recoverOrphanedTurn(turn, lease)),
+      releasePatrolSessionIfIdle: sessionId => this.releasePatrolSessionIfIdle(sessionId),
+    })
     this.installEventBridges()
     ctx.effect(() => async () => { await this.disposeAllSessions() }, 'enterprise-coordinator: dispose live sessions')
   }
@@ -259,7 +289,7 @@ export class EnterpriseExecutionCoordinator extends Service {
         ...(resolvedSkills.length === 0 ? {} : { skills: resolvedSkills }),
       })
 
-      const sessionId = `ses_${randomUUID()}`
+      const sessionId = input.sessionId ?? `ses_${randomUUID()}`
       let reserved = false
       let mounted: LiveSessionState | undefined
       try {
@@ -277,7 +307,7 @@ export class EnterpriseExecutionCoordinator extends Service {
         reserved = true
 
         mounted = await this.mountAgent(record, tenant, 'create', modelBinding, mcpBinding)
-        await this.ctx.sessionPersistence.flush()
+        await this.config.mysqlPersistence.flushSession(sessionId)
         const activeRecord = await this.ctx.enterpriseStore.activateSession(sessionId)
         mounted.record = activeRecord
         this.sessions.set(sessionId, mounted)
@@ -286,6 +316,8 @@ export class EnterpriseExecutionCoordinator extends Service {
         if (mounted !== undefined) {
           this.sessions.delete(sessionId)
           await mounted.handle.dispose().catch(() => undefined)
+          await this.config.mysqlPersistence.closeWriter(sessionId).catch(() => undefined)
+          await mounted.mcpBinding.close().catch(() => undefined)
         } else {
           await mcpBinding.close().catch(() => undefined)
         }
@@ -306,7 +338,7 @@ export class EnterpriseExecutionCoordinator extends Service {
   }
 
   /** List sessions owned by the caller's tenant and workspace. */
-  async listSessions(tenant: TenantContext, limit = 50): Promise<readonly EnterpriseSessionRecord[]> {
+  async listSessions(tenant: TenantContext, limit: number = 50): Promise<readonly EnterpriseSessionRecord[]> {
     return await this.ctx.enterpriseStore.listSessions(tenant.tenantId, tenant.workspaceId, limit)
   }
 
@@ -333,7 +365,7 @@ export class EnterpriseExecutionCoordinator extends Service {
   async listApprovals(
     tenant: TenantContext,
     status?: ApprovalStatus,
-    limit = 50,
+    limit: number = 50,
   ): Promise<readonly EnterpriseApprovalRecord[]> {
     return await this.ctx.enterpriseStore.listApprovals(tenant.tenantId, tenant.workspaceId, status, limit)
   }
@@ -357,153 +389,50 @@ export class EnterpriseExecutionCoordinator extends Service {
   ): Promise<EnterpriseSessionRecord> {
     this.assertAccepting()
     return await this.trackMutation(async () => {
-      const session = await this.getSession(actor, sessionId)
-      if (actor.principalType !== 'human') {
-        throw new EnterpriseError('FORBIDDEN_TAKEOVER', 'Only human principals may attach to take over a session', false)
-      }
-      const hasTakeoverRole = actor.roles.includes('ops:takeover') || actor.roles.includes('ops:admin')
-      if (!hasTakeoverRole) {
-        throw new EnterpriseError('FORBIDDEN_TAKEOVER', 'Caller lacks ops:takeover or ops:admin role', false)
-      }
-      if (session.status !== 'ACTIVE' || session.activeTurnId !== null) {
-        throw new EnterpriseError('SESSION_BUSY', 'Session must be ACTIVE with no running turn before attach takeover', true)
-      }
+      return await this.sessionLocks.run(sessionId, async () => {
+        const session = await this.getSession(actor, sessionId)
+        if (actor.principalType !== 'human') {
+          throw new EnterpriseError('FORBIDDEN_TAKEOVER', 'Only human principals may attach to take over a session', false)
+        }
+        const hasTakeoverRole = actor.roles.includes('ops:takeover') || actor.roles.includes('ops:admin')
+        if (!hasTakeoverRole) {
+          throw new EnterpriseError('FORBIDDEN_TAKEOVER', 'Caller lacks ops:takeover or ops:admin role', false)
+        }
+        if (session.status !== 'ACTIVE' || session.activeTurnId !== null) {
+          throw new EnterpriseError('SESSION_BUSY', 'Session must be ACTIVE with no running turn before attach takeover', true)
+        }
 
-      const live = await this.ensureSessionMounted(session, actor)
-      recordSessionAttached(live.handle.agent.session, {
-        previousOwner: session.takenOverBy ?? session.ownerSubject,
-        newOwner: actor.subject,
-        reason,
+        const live = await this.ensureSessionMountedLocked(session, actor)
+        live.activeRefs += 1
+        try {
+          recordSessionAttached(live.handle.agent.session, {
+            previousOwner: session.takenOverBy ?? session.ownerSubject,
+            newOwner: actor.subject,
+            reason,
+          })
+          await this.config.mysqlPersistence.flushSession(sessionId)
+          const updated = await this.ctx.enterpriseStore.attachSession(sessionId, actor.subject)
+          live.record = updated
+          return updated
+        } finally {
+          live.activeRefs = Math.max(0, live.activeRefs - 1)
+          await this.evictIfPatrolIdleLocked(sessionId)
+        }
       })
-      await this.ctx.sessionPersistence.flush()
-      const updated = await this.ctx.enterpriseStore.attachSession(sessionId, actor.subject)
-      live.record = updated
-      return updated
     })
   }
 
   /**
-   * Execute a deterministic probe-first patrol cycle:
-   * - Healthy probes exit immediately with 0 LLM tokens and 0 session rows
-   * - Known active noise (unexpired TTL, unchanged appVersion, below burstThreshold) exits with 0 LLM tokens
-   * - Real anomalies or break-glass invalidations spawn an `ops_patrol` Agent session with sandbox & MCP tools
+   * Execute or idempotently replay a probe-first patrol cycle (`POST /v1/patrols/run`).
+   * Supports durable `Idempotency-Key` deduplication and optional structured per-item review mode.
    */
   async runPatrol(actor: TenantContext, input: RunPatrolInput): Promise<RunPatrolOutcome> {
-    this.assertAccepting()
-    if (actor.principalType !== 'service' && !actor.roles.includes('ops:admin')) {
-      throw new EnterpriseError('FORBIDDEN_PRINCIPAL', 'Patrol triggers require a service principal', false)
-    }
-    const canPatrol = actor.roles.includes('patrol:run') || actor.roles.includes('ops:admin')
-    if (!canPatrol) {
-      throw new EnterpriseError('FORBIDDEN_PRINCIPAL', 'Caller lacks patrol:run or ops:admin role', false)
-    }
+    return await this.patrolRunner.runPatrol(actor, input)
+  }
 
-    // Fast path 1: healthy store -> 0 LLM tokens
-    if (input.probe.healthy) {
-      return {
-        action: 'SKIPPED_HEALTHY',
-        llmTokensUsed: 0,
-        breakGlassReason: null,
-        memoryId: null,
-        sessionId: null,
-        turn: null,
-      }
-    }
-
-    const errorCode = input.probe.errorCode ?? 'ANOMALY_DETECTED'
-    const observedCount = input.probe.observedCount ?? 1
-    const opsMemory = this.ctx.get('enterpriseOpsMemory')
-    let breakGlassReason: string | null = null
-    let breakGlassMemoryId: string | null = null
-    let breakGlassDetail = ''
-
-    // Fast path 2: OpsMemory known-noise suppression with 3-way break-glass
-    if (opsMemory !== undefined) {
-      const evaluated = await opsMemory.evaluateNoiseSuppression({
-        tenantId: actor.tenantId,
-        workspaceId: actor.workspaceId,
-        serviceName: input.serviceName,
-        errorCode,
-        currentAppVersion: input.appVersion,
-        observedCount,
-      })
-      if (evaluated.kind === 'suppressed') {
-        return {
-          action: 'SUPPRESSED_KNOWN_NOISE',
-          llmTokensUsed: 0,
-          breakGlassReason: null,
-          memoryId: evaluated.memory.memoryId,
-          sessionId: null,
-          turn: null,
-        }
-      }
-      if (evaluated.kind === 'break_glass') {
-        breakGlassReason = evaluated.reason
-        breakGlassMemoryId = evaluated.memory.memoryId
-        breakGlassDetail = evaluated.detail
-      }
-    }
-
-    // Escalation path: spawn ops_patrol session and execute investigation turn
-    const session = await this.createSession(actor, {
-      profile: 'ops_patrol',
-      modelSelection: input.modelSelection,
-      ...(input.mcpBindings === undefined ? {} : { mcpBindings: input.mcpBindings }),
-      correlationContext: {
-        trigger: 'patrol',
-        storeId: input.storeId,
-        serviceName: input.serviceName,
-        appVersion: input.appVersion,
-        errorCode,
-        observedCount,
-        ...(breakGlassReason === null ? {} : { breakGlassReason }),
-      },
-    })
-
-    if (breakGlassReason !== null && breakGlassMemoryId !== null) {
-      const live = this.sessions.get(session.sessionId)
-      if (live !== undefined) {
-        recordPatrolBreakGlass(live.handle.agent.session, {
-          memoryId: breakGlassMemoryId,
-          serviceName: input.serviceName,
-          errorCode,
-          reason: breakGlassDetail,
-        })
-      }
-    }
-
-    const prompt = input.probe.prompt?.trim() || [
-      `Automated patrol escalation for store ${input.storeId} (service=${input.serviceName}, appVersion=${input.appVersion}).`,
-      `Detected errorCode=${errorCode} with observedCount=${String(observedCount)}.`,
-      ...(breakGlassReason === null ? [] : [`Break-glass reason: ${breakGlassReason} (${breakGlassDetail}).`]),
-      'Fetch relevant batch/reconciliation data via bound MCP tools, run deterministic analysis in the sandbox if spilled, and summarize root cause.',
-    ].join(' ')
-
-    const admitted = await this.submitTurn(actor, session.sessionId, {
-      requestId: input.requestId,
-      idempotencyKey: `patrol-${randomUUID()}`,
-      messageId: `msg-patrol-${randomUUID()}`,
-      content: prompt,
-    })
-    const outcome = await admitted.wait()
-    if (outcome.kind === 'waiting_approval') {
-      return {
-        action: 'ESCALATED_TO_AGENT',
-        llmTokensUsed: 0,
-        breakGlassReason,
-        memoryId: breakGlassMemoryId,
-        sessionId: session.sessionId,
-        turn: null,
-      }
-    }
-    return {
-      action: 'ESCALATED_TO_AGENT',
-      llmTokensUsed: outcome.result.evidence.usage.totalTokens,
-      breakGlassReason,
-      memoryId: breakGlassMemoryId,
-      sessionId: session.sessionId,
-      turn: outcome.result,
-    }
+  /** Fetch one persisted patrol run record after verifying tenant + workspace ownership. */
+  async getPatrolRun(actor: TenantContext, patrolRunId: string): Promise<EnterprisePatrolRunRecord> {
+    return await this.patrolRunner.getPatrolRun(actor, patrolRunId)
   }
 
   /**
@@ -525,8 +454,10 @@ export class EnterpriseExecutionCoordinator extends Service {
     let quotaHandedOff = false
     let lease: ActiveTurnLease | undefined
     let leaseHandedOff = false
+    let unstartedTurnId: string | undefined
     try {
       const admitted = await this.ctx.enterpriseStore.admitTurn({
+        ...(input.turnId === undefined ? {} : { turnId: input.turnId }),
         sessionId: session.sessionId,
         tenantId: tenant.tenantId,
         idempotencyKey: input.idempotencyKey,
@@ -535,7 +466,9 @@ export class EnterpriseExecutionCoordinator extends Service {
         inputPayload: {
           content: input.content,
           ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
+          ...(input.serverPatrolReview === undefined ? {} : { __patrolReviewContext: input.serverPatrolReview }),
         },
+        ...(input.patrolFencing === undefined ? {} : { patrolFencing: input.patrolFencing }),
       })
 
       if (admitted.replayed) {
@@ -562,6 +495,8 @@ export class EnterpriseExecutionCoordinator extends Service {
         }
       }
 
+      unstartedTurnId = admitted.turn.turnId
+
       const leaseManager = this.ctx.get('enterpriseLease')
       if (leaseManager !== undefined) {
         lease = await leaseManager.tryAcquire(admitted.turn.turnId)
@@ -570,17 +505,50 @@ export class EnterpriseExecutionCoordinator extends Service {
         }
       }
 
-      const live = await this.ensureSessionMounted(session, tenant)
-      const tracker = this.createTurnTracker(admitted.turn.turnId, sessionId, input.requestId, releaseQuota, lease)
+      const serverPatrolReview = input.serverPatrolReview ?? null
+      const { live, tracker, startSeq } = await this.sessionLocks.run(sessionId, async () => {
+        const mounted = await this.ensureSessionMountedLocked(session, tenant)
+        const trk = this.createTurnTracker(
+          admitted.turn.turnId,
+          sessionId,
+          input.requestId,
+          releaseQuota,
+          lease,
+          serverPatrolReview,
+        )
+        mounted.activeRefs += 1
+        mounted.currentTurnId = admitted.turn.turnId
+        mounted.structuredOutput = null
+        resetPatrolReviewState(mounted.patrolReviewState)
+        if (serverPatrolReview !== null) {
+          this.armPatrolReviewTool(mounted, trk, serverPatrolReview)
+        }
+        const seq = Number(mounted.handle.agent.session.seq)
+        trk.eventStartSeq = seq
+        try {
+          const started = await this.ctx.enterpriseStore.markTurnRunning(
+            admitted.turn.turnId,
+            seq,
+            this.config.replicaId,
+            { requireAccepted: true },
+          )
+          if (!started) {
+            throw new EnterpriseError('SESSION_BUSY', 'Turn was already claimed by another replica', true)
+          }
+        } catch (error) {
+          trk.disposeTurnTools?.()
+          mounted.activePatrolReview = null
+          mounted.currentTurnId = null
+          mounted.activeRefs = Math.max(0, mounted.activeRefs - 1)
+          await this.evictIfPatrolIdleLocked(sessionId, mounted)
+          throw error
+        }
+        this.activeTurns.set(admitted.turn.turnId, trk)
+        return { live: mounted, tracker: trk, startSeq: seq }
+      })
+      unstartedTurnId = undefined
       quotaHandedOff = true
       leaseHandedOff = true
-      this.activeTurns.set(admitted.turn.turnId, tracker)
-      live.currentTurnId = admitted.turn.turnId
-      live.structuredOutput = null
-
-      const startSeq = Number(live.handle.agent.session.seq)
-      tracker.eventStartSeq = startSeq
-      await this.ctx.enterpriseStore.markTurnRunning(admitted.turn.turnId, startSeq, this.config.replicaId)
 
       this.emitToListeners(sessionId, {
         sessionId,
@@ -607,6 +575,14 @@ export class EnterpriseExecutionCoordinator extends Service {
         wait: () => tracker.completion,
       }
     } catch (error) {
+      if (unstartedTurnId !== undefined) {
+        const domainErr = error instanceof EnterpriseError
+          ? error
+          : new EnterpriseError('RUNTIME_INTERNAL_ERROR', 'Turn startup failed before execution', true)
+        await this.ctx.enterpriseStore
+          .abortUnstartedTurn(session.sessionId, unstartedTurnId, domainErr.toDetail())
+          .catch(() => undefined)
+      }
       if (!leaseHandedOff && lease !== undefined) await lease.release().catch(() => undefined)
       if (!quotaHandedOff) await releaseQuota()
       throw error
@@ -633,50 +609,94 @@ export class EnterpriseExecutionCoordinator extends Service {
         throw new EnterpriseError('APPROVAL_NOT_FOUND', 'Approval ticket not found', false)
       }
       this.ctx.enterpriseGovernance.assertApproverAuthorized(approver, approval)
+      if (approval.status !== 'PENDING') {
+        throw new EnterpriseError(
+          'APPROVAL_ALREADY_RESOLVED',
+          `Approval ticket is already resolved (status=${approval.status})`,
+          false,
+        )
+      }
 
       const session = await this.getSession(approver, approval.sessionId)
       const turn = await this.ctx.enterpriseStore.getTurn(approval.turnId)
       if (turn === undefined) {
         throw new EnterpriseError('TURN_NOT_FOUND', 'Owning turn for approval was not found', false)
       }
+      if (this.activeTurns.size >= this.config.maxActiveTurns) {
+        throw new EnterpriseError('RUNTIME_CAPACITY_EXCEEDED', 'Maximum active turns reached', true)
+      }
 
       const decisionReason = input.reason?.trim() || (input.decision === 'approve' ? 'Approved by operator' : 'Rejected by operator')
+      // Enforce and acquire tenant quota BEFORE acquiring Redis turn lease or resolving the approval in MySQL,
+      // so 429 TENANT_QUOTA_EXCEEDED keeps the ticket PENDING/retryable and never leaks leases or slots.
+      const releaseQuota = await this.acquireTenantQuota(session.tenantId, `apr_${approvalId}`)
+      let quotaHandedOff = false
       const leaseManager = this.ctx.get('enterpriseLease')
       let lease: ActiveTurnLease | undefined
       let leaseHandedOff = false
-      if (leaseManager !== undefined) {
-        lease = await leaseManager.tryAcquire(turn.turnId)
-        if (lease === undefined) {
-          throw new EnterpriseError('SESSION_BUSY', 'Turn is currently leased by another replica', true)
-        }
-      }
-
-      let currentApproval: EnterpriseApprovalRecord
+      let mountedLive: LiveSessionState | undefined
+      let mountedTracker: ActiveTurnTracker | undefined
+      let turnDriven = false
       try {
-        currentApproval = await this.ctx.enterpriseStore.resolveApproval({
+        if (leaseManager !== undefined) {
+          lease = await leaseManager.tryAcquire(turn.turnId)
+          if (lease === undefined) {
+            throw new EnterpriseError('SESSION_BUSY', 'Turn is currently leased by another replica', true)
+          }
+        }
+
+        let currentApproval = await this.ctx.enterpriseStore.resolveApproval({
           approvalId,
           decision: input.decision,
           decidedBy: approver.subject,
           decisionReason,
         })
-      } catch (error) {
-        if (lease !== undefined) await lease.release().catch(() => undefined)
-        throw error
-      }
-
-      const releaseQuota = await this.acquireTenantQuota(approver.tenantId, `apr_${approvalId}`)
-      let quotaHandedOff = false
-      try {
-        const live = await this.ensureSessionMounted(session, approver)
-        const tracker = this.createTurnTracker(turn.turnId, session.sessionId, turn.requestId, releaseQuota, lease)
+        const serverPatrolReview = extractServerPatrolReviewContext(turn.inputPayload) ?? null
+        // Never inherit approver's extra roles/scopes when resuming a patrol review turn.
+        const executionTenant = serverPatrolReview === null
+          ? approver
+          : reconstructPatrolReviewActor(serverPatrolReview)
+        const prepared = await this.sessionLocks.run(session.sessionId, async () => {
+          // Cross-replica takeover after crash: caller already holds exclusive Redis turn lease.
+          if (lease !== undefined && !this.config.mysqlPersistence.hasActiveWriter(session.sessionId)) {
+            await this.config.mysqlPersistence.reclaimStaleWriter(session.sessionId)
+          }
+          const live = await this.ensureSessionMountedLocked(session, executionTenant)
+          const tracker = this.createTurnTracker(
+            turn.turnId,
+            session.sessionId,
+            turn.requestId,
+            releaseQuota,
+            lease,
+            serverPatrolReview,
+          )
+          live.activeRefs += 1
+          live.currentTurnId = turn.turnId
+          live.structuredOutput = null
+          resetPatrolReviewState(live.patrolReviewState)
+          if (serverPatrolReview !== null) {
+            this.armPatrolReviewTool(live, tracker, serverPatrolReview)
+          }
+          const startSeq = turn.eventStartSequence ?? Number(live.handle.agent.session.seq)
+          tracker.eventStartSeq = startSeq
+          try {
+            await this.ctx.enterpriseStore.markTurnRunning(turn.turnId, startSeq, this.config.replicaId)
+          } catch (error) {
+            tracker.disposeTurnTools?.()
+            live.activePatrolReview = null
+            live.currentTurnId = null
+            live.activeRefs = Math.max(0, live.activeRefs - 1)
+            await this.evictIfPatrolIdleLocked(session.sessionId, live)
+            throw error
+          }
+          this.activeTurns.set(turn.turnId, tracker)
+          return { live, tracker }
+        })
+        mountedLive = prepared.live
+        mountedTracker = prepared.tracker
+        const { live, tracker } = prepared
         quotaHandedOff = true
         leaseHandedOff = true
-        const startSeq = turn.eventStartSequence ?? Number(live.handle.agent.session.seq)
-        tracker.eventStartSeq = startSeq
-        await this.ctx.enterpriseStore.markTurnRunning(turn.turnId, startSeq, this.config.replicaId)
-        this.activeTurns.set(turn.turnId, tracker)
-        live.currentTurnId = turn.turnId
-        live.structuredOutput = null
 
         let followupText: string
         if (input.decision === 'approve') {
@@ -763,6 +783,7 @@ export class EnterpriseExecutionCoordinator extends Service {
           content: [{ type: 'text', text: followupText }],
           source: { kind: 'enterprise-approval', approvalId },
         })
+        turnDriven = true
         void this.driveTurn(live, tracker, followupMessage)
 
         const waitMs = input.waitTimeoutMs ?? 30_000
@@ -782,30 +803,42 @@ export class EnterpriseExecutionCoordinator extends Service {
           status: waited.result.status,
         }
       } catch (error) {
-        if (!leaseHandedOff && lease !== undefined) await lease.release().catch(() => undefined)
-        if (!quotaHandedOff) await releaseQuota()
+        if (!turnDriven && mountedLive !== undefined && mountedTracker !== undefined) {
+          mountedTracker.disposeTurnTools?.()
+          mountedLive.activePatrolReview = null
+          mountedLive.currentTurnId = null
+          mountedLive.activeRefs = Math.max(0, mountedLive.activeRefs - 1)
+          this.activeTurns.delete(mountedTracker.turnId)
+          await lease?.release().catch(() => undefined)
+          await releaseQuota().catch(() => undefined)
+          await this.releasePatrolSessionIfIdle(session.sessionId).catch(() => undefined)
+          this.notifyIdleWaiters()
+        } else {
+          if (!leaseHandedOff && lease !== undefined) await lease.release().catch(() => undefined)
+          if (!quotaHandedOff) await releaseQuota()
+        }
         throw error
       }
     })
   }
 
   /**
-   * Take over and complete an orphaned `RUNNING` turn whose previous owning replica crashed (`kill -9`).
-   * The caller (`HaRecoveryRunner`) MUST already hold `lease`; this method owns releasing `lease` on every exit path.
+   * Take over and complete an orphaned `ACCEPTED` or `RUNNING` turn whose previous owning replica crashed (`kill -9`).
+   * When `lease` is provided (HA mode), this method owns releasing `lease` on every exit path.
    */
-  async recoverOrphanedTurn(turn: EnterpriseTurnRecord, lease: ActiveTurnLease): Promise<void> {
+  async recoverOrphanedTurn(turn: EnterpriseTurnRecord, lease?: ActiveTurnLease): Promise<void> {
     if (this.state.draining || this.activeTurns.has(turn.turnId)) {
-      await lease.release().catch(() => undefined)
+      await lease?.release().catch(() => undefined)
       return
     }
     const latest = await this.ctx.enterpriseStore.getTurn(turn.turnId)
-    if (latest?.status !== 'RUNNING') {
-      await lease.release().catch(() => undefined)
+    if (latest === undefined || (latest.status !== 'RUNNING' && latest.status !== 'ACCEPTED')) {
+      await lease?.release().catch(() => undefined)
       return
     }
     const session = await this.ctx.enterpriseStore.getSession(latest.sessionId)
     if (session === undefined) {
-      await lease.release().catch(() => undefined)
+      await lease?.release().catch(() => undefined)
       return
     }
 
@@ -813,11 +846,11 @@ export class EnterpriseExecutionCoordinator extends Service {
     let quotaHandedOff = false
     let leaseHandedOff = false
     try {
-      releaseQuota = await this.acquireTenantQuota(session.tenantId, `ha_${turn.turnId}_${randomUUID()}`)
+      const acquiredQuota = await this.acquireTenantQuota(session.tenantId, `ha_${turn.turnId}_${randomUUID()}`)
+      releaseQuota = acquiredQuota
       const previousOwner = latest.ownerReplicaId
+      const wasUnstartedAccepted = latest.status === 'ACCEPTED'
       const recoveredTurn = await this.ctx.enterpriseStore.markTurnRecovered(turn.turnId, this.config.replicaId)
-      await this.config.mysqlPersistence.reclaimStaleWriter(session.sessionId)
-
       const storeFromContext = typeof session.correlationContext?.['storeId'] === 'string'
         ? session.correlationContext['storeId']
         : undefined
@@ -829,50 +862,64 @@ export class EnterpriseExecutionCoordinator extends Service {
         roles: ['ops:read', 'patrol:run'],
         scopes: storeFromContext === undefined ? ['store:*'] : [`store:${storeFromContext}`],
       })
-
-      const live = await this.ensureSessionMounted(session, recoveryTenant)
-      recordHaTurnRecovered(live.handle.agent.session, {
-        turnId: turn.turnId,
-        previousOwnerReplica: previousOwner,
-        recoveredByReplica: this.config.replicaId,
-        recoveryAttempt: recoveredTurn.recoveryAttempts,
+      const serverPatrolReview = extractServerPatrolReviewContext(latest.inputPayload) ?? null
+      const effectiveRecoveryTenant = serverPatrolReview === null
+        ? recoveryTenant
+        : reconstructPatrolReviewActor(serverPatrolReview)
+      const { live, tracker } = await this.sessionLocks.run(session.sessionId, async () => {
+        await this.config.mysqlPersistence.reclaimStaleWriter(session.sessionId)
+        const mounted = await this.ensureSessionMountedLocked(session, effectiveRecoveryTenant)
+        recordHaTurnRecovered(mounted.handle.agent.session, {
+          turnId: turn.turnId,
+          previousOwnerReplica: previousOwner,
+          recoveredByReplica: this.config.replicaId,
+          recoveryAttempt: recoveredTurn.recoveryAttempts,
+        })
+        const trk = this.createTurnTracker(
+          turn.turnId,
+          session.sessionId,
+          latest.requestId,
+          acquiredQuota,
+          lease,
+          serverPatrolReview,
+        )
+        mounted.activeRefs += 1
+        mounted.currentTurnId = turn.turnId
+        mounted.structuredOutput = null
+        resetPatrolReviewState(mounted.patrolReviewState)
+        if (serverPatrolReview !== null) {
+          this.armPatrolReviewTool(mounted, trk, serverPatrolReview)
+        }
+        trk.eventStartSeq = latest.eventStartSequence ?? Number(mounted.handle.agent.session.seq)
+        this.activeTurns.set(turn.turnId, trk)
+        return { live: mounted, tracker: trk }
       })
-
-      const tracker = this.createTurnTracker(
-        turn.turnId,
-        session.sessionId,
-        latest.requestId,
-        releaseQuota,
-        lease,
-      )
       quotaHandedOff = true
       leaseHandedOff = true
-      tracker.eventStartSeq = latest.eventStartSequence ?? Number(live.handle.agent.session.seq)
-      this.activeTurns.set(turn.turnId, tracker)
-      live.currentTurnId = turn.turnId
-      live.structuredOutput = null
 
       const originalPrompt = typeof latest.inputPayload['content'] === 'string'
         ? latest.inputPayload['content']
         : ''
-      const recoveryPrompt = [
-        `[HA crash recovery by replica ${this.config.replicaId}, attempt ${String(recoveredTurn.recoveryAttempts)}]`,
-        'The previous runtime replica crashed before completing this turn.',
-        'Continue and complete the original request below. Side-effect tools already executed in this turn are guarded by the runtime idempotency ledger and replay cached results safely.',
-        `Original request: ${originalPrompt}`,
-      ].join('\n')
+      const promptText = wasUnstartedAccepted
+        ? originalPrompt
+        : [
+          `[HA crash recovery by replica ${this.config.replicaId}, attempt ${String(recoveredTurn.recoveryAttempts)}]`,
+          'The previous runtime replica crashed before completing this turn.',
+          'Continue and complete the original request below. Side-effect tools already executed in this turn are guarded by the runtime idempotency ledger and replay cached results safely.',
+          `Original request: ${originalPrompt}`,
+        ].join('\n')
 
       this.ctx.logger.info(
-        `enterprise-ha: replica "${this.config.replicaId}" recovering turn ${turn.turnId} (session=${session.sessionId}, prevOwner=${previousOwner ?? 'unknown'}, attempt=${String(recoveredTurn.recoveryAttempts)})`,
+        `enterprise-ha: replica "${this.config.replicaId}" recovering ${latest.status} turn ${turn.turnId} (session=${session.sessionId}, prevOwner=${previousOwner ?? 'unknown'}, attempt=${String(recoveredTurn.recoveryAttempts)})`,
       )
 
       void this.driveTurn(live, tracker, createUserMessage({
-        content: [{ type: 'text', text: recoveryPrompt }],
+        content: [{ type: 'text', text: promptText }],
         source: { kind: 'user' },
       }))
       await tracker.completion
     } catch (error) {
-      if (!leaseHandedOff) await lease.release().catch(() => undefined)
+      if (!leaseHandedOff) await lease?.release().catch(() => undefined)
       if (!quotaHandedOff && releaseQuota !== undefined) await releaseQuota().catch(() => undefined)
       throw error
     }
@@ -901,12 +948,20 @@ export class EnterpriseExecutionCoordinator extends Service {
     bucket.add(listener)
     return () => {
       bucket.delete(listener)
-      if (bucket.size === 0) this.listeners.delete(sessionId)
+      if (bucket.size === 0) {
+        this.listeners.delete(sessionId)
+        if (this.sessions.get(sessionId)?.releaseWhenIdle === true) {
+          void this.trackMutation(() => this.releasePatrolSessionIfIdle(sessionId))
+        }
+      }
     }
   }
 
-  /** Ensure `session` is mounted in process memory, transparently rehydrating from MySQL when absent. */
-  private async ensureSessionMounted(
+  /**
+   * Ensure `session` is mounted in process memory, transparently rehydrating from MySQL when absent.
+   * Callers MUST already hold `withSessionLock(record.sessionId)`.
+   */
+  private async ensureSessionMountedLocked(
     record: EnterpriseSessionRecord,
     tenant: TenantContext,
   ): Promise<LiveSessionState> {
@@ -1109,11 +1164,24 @@ export class EnterpriseExecutionCoordinator extends Service {
       // Enforce declarative per-turn step budget with Soft Wrap-Up on the final step
       // (so the model synthesizes a complete answer instead of stopping abruptly) plus hard ceiling.
       const maxSteps = this.config.maxStepsPerTurnOverride ?? profile.limits.maxStepsPerTurn
-      const requiredStructuredTool = profile.output.mode === 'structured_tool' ? profile.output.toolName : null
+      const resolveRequiredStructuredTool = (): string | null => {
+        if (profile.output.mode === 'structured_tool') {
+          return stateBox.state?.structuredOutput === null ? profile.output.toolName : null
+        }
+        if (
+          stateBox.state?.activePatrolReview !== null
+          && stateBox.state?.activePatrolReview !== undefined
+          && stateBox.state.patrolReviewState.submission === null
+        ) {
+          return PATROL_REVIEW_TOOL_NAME
+        }
+        return null
+      }
       let wrapUpActive = false
 
       disposers.push(agentCtx.on('tools/pre-execute', async (exec, next) => {
-        if (wrapUpActive && exec.name !== requiredStructuredTool) {
+        const requiredTool = resolveRequiredStructuredTool()
+        if (wrapUpActive && exec.name !== requiredTool) {
           return {
             kind: 'deny',
             reason: `STEP_BUDGET_WRAPUP: Final step (${String(maxSteps)}/${String(maxSteps)}) reached; external tool calls are disabled. Synthesize your final answer now.`,
@@ -1132,8 +1200,9 @@ export class EnterpriseExecutionCoordinator extends Service {
           wrapUpActive = true
           const decision = await next()
           if (decision.kind !== 'enter') return decision
-          const wrapUpPrompt = requiredStructuredTool !== null
-            ? `[Step budget final step (${String(payload.step)}/${String(maxSteps)})]: Stop external exploration and immediately call "${requiredStructuredTool}" with your authoritative structured verdict based on collected evidence.`
+          const requiredTool = resolveRequiredStructuredTool()
+          const wrapUpPrompt = requiredTool !== null
+            ? `[Step budget final step (${String(payload.step)}/${String(maxSteps)})]: Stop external exploration and immediately call "${requiredTool}" with your authoritative structured verdict based on collected evidence.`
             : `[Step budget final step (${String(payload.step)}/${String(maxSteps)})]: External tool calls are disabled for this final step. Synthesize a complete, structured final answer using only the evidence gathered so far—clearly separating verified facts, conclusions, and remaining gaps—and let the user know they can send a follow-up message on this session to continue.`
           const noticeMsg = createUserMessage({
             content: [{ type: 'text', text: wrapUpPrompt }],
@@ -1177,12 +1246,30 @@ export class EnterpriseExecutionCoordinator extends Service {
       handle: agentHandle,
       agentCtx,
       mcpBinding,
+      releaseWhenIdle: record.profileId === 'ops_patrol',
       activeTenant: tenant,
+      activeRefs: 0,
       structuredOutput: null,
+      activePatrolReview: null,
+      patrolReviewState: { submission: null, structuredOutput: null, error: null },
       currentTurnId: null,
     }
     stateBox.state = live
     return live
+  }
+
+  private armPatrolReviewTool(
+    live: LiveSessionState,
+    tracker: ActiveTurnTracker,
+    reviewContext: ServerPatrolReviewContext,
+  ): void {
+    live.activePatrolReview = reviewContext
+    tracker.disposeTurnTools = live.agentCtx.tools.register(createPatrolReviewTool({
+      reviewContext,
+      getTurnId: () => live.currentTurnId,
+      getSession: () => live.handle.agent.session,
+      state: live.patrolReviewState,
+    }))
   }
 
   private createInvestigateStoresParallelTool(
@@ -1367,7 +1454,7 @@ export class EnterpriseExecutionCoordinator extends Service {
         origin: 'subagent',
         delegationDepth: 1,
       })
-      await this.ctx.sessionPersistence.flush()
+      await this.config.mysqlPersistence.flushSession(childSessionId)
       const activeChild = await this.ctx.enterpriseStore.activateSession(childSessionId)
       mounted.record = activeChild
       this.sessions.set(childSessionId, mounted)
@@ -1423,6 +1510,7 @@ export class EnterpriseExecutionCoordinator extends Service {
     requestId: string,
     releaseQuota: () => Promise<void>,
     lease: ActiveTurnLease | undefined,
+    serverPatrolReview: ServerPatrolReviewContext | null = null,
   ): ActiveTurnTracker {
     const deferred = Promise.withResolvers<TurnWaitOutcome>()
     return {
@@ -1436,6 +1524,8 @@ export class EnterpriseExecutionCoordinator extends Service {
       toolCallMeta: new Map(),
       releaseQuota,
       lease,
+      serverPatrolReview,
+      disposeTurnTools: undefined,
       pendingApproval: null,
       finalMessage: '',
       usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
@@ -1463,10 +1553,12 @@ export class EnterpriseExecutionCoordinator extends Service {
   ): Promise<void> {
     const agent = live.handle.agent
     const profile = this.ctx.enterpriseProfiles.require(live.record.profileId)
+    let outcomeToResolve: TurnWaitOutcome | undefined
+    let forceEvict = false
     try {
       agent.followup(message)
       await agent.whenIdle()
-      await this.ctx.sessionPersistence.flush()
+      await this.config.mysqlPersistence.flushSession(tracker.sessionId)
 
       // Durable HITL suspend: release live in-memory AgentHandle and MCP connections immediately.
       if (tracker.pendingApproval !== null) {
@@ -1484,8 +1576,8 @@ export class EnterpriseExecutionCoordinator extends Service {
             approval,
           },
         })
-        await this.evictLiveSession(tracker.sessionId)
-        tracker.resolve({ kind: 'waiting_approval', approval })
+        forceEvict = true
+        outcomeToResolve = { kind: 'waiting_approval', approval }
         return
       }
 
@@ -1495,19 +1587,35 @@ export class EnterpriseExecutionCoordinator extends Service {
 
       let status: TurnResult['status'] = 'COMPLETED'
       let errorDetail = tracker.error?.toDetail() ?? null
+      let validatedStructuredOutput: Readonly<Record<string, unknown>> | null = live.structuredOutput
 
       if (tracker.cancelled) {
         status = 'CANCELLED'
         errorDetail = null
+        validatedStructuredOutput = null
       } else if (tracker.error !== null) {
         status = 'FAILED'
+        validatedStructuredOutput = null
       } else if (profile.output.mode === 'structured_tool' && live.structuredOutput === null) {
         status = 'FAILED'
+        validatedStructuredOutput = null
         errorDetail = new EnterpriseError(
           'PROFILE_INPUT_INVALID',
           `Profile "${profile.id}" requires calling "${profile.output.toolName}" before turn completion`,
           false,
         ).toDetail()
+      } else if (tracker.serverPatrolReview !== null) {
+        const checked = verifyPatrolReviewCompletion(
+          tracker.serverPatrolReview,
+          live.patrolReviewState,
+        )
+        if (checked.ok) {
+          validatedStructuredOutput = checked.structuredOutput
+        } else {
+          status = 'FAILED'
+          validatedStructuredOutput = null
+          errorDetail = checked.error
+        }
       }
 
       const result: TurnResult = {
@@ -1516,7 +1624,7 @@ export class EnterpriseExecutionCoordinator extends Service {
         status,
         output: {
           finalMessage: tracker.finalMessage,
-          structuredOutput: live.structuredOutput,
+          structuredOutput: validatedStructuredOutput,
         },
         evidence: {
           requestId: tracker.requestId,
@@ -1544,7 +1652,7 @@ export class EnterpriseExecutionCoordinator extends Service {
         time: completedAt,
         data: { turnId: tracker.turnId, status, result },
       })
-      tracker.resolve({ kind: 'settled', result })
+      outcomeToResolve = { kind: 'settled', result }
     } catch (error) {
       const domainError = error instanceof EnterpriseError
         ? error
@@ -1560,21 +1668,76 @@ export class EnterpriseExecutionCoordinator extends Service {
         time: failed.completedAt,
         data: { turnId: tracker.turnId, status: 'FAILED', error: failed.error },
       })
-      tracker.resolve({ kind: 'settled', result: failed })
+      outcomeToResolve = { kind: 'settled', result: failed }
     } finally {
-      live.currentTurnId = null
-      this.activeTurns.delete(tracker.turnId)
-      await tracker.lease?.release().catch(() => undefined)
-      await tracker.releaseQuota().catch(() => undefined)
-      this.notifyIdleWaiters()
+      try {
+        tracker.disposeTurnTools?.()
+        if (live.currentTurnId === tracker.turnId) {
+          live.activePatrolReview = null
+          resetPatrolReviewState(live.patrolReviewState)
+          live.currentTurnId = null
+        }
+        live.activeRefs = Math.max(0, live.activeRefs - 1)
+        this.activeTurns.delete(tracker.turnId)
+        // Evict ONLY this exact live instance BEFORE releasing the turn lease or awaiting quota cleanup,
+        // so a concurrently resumed HITL session (or delayed releaseQuota) can never be destroyed.
+        if (forceEvict) {
+          await this.evictSessionInstance(tracker.sessionId, live, false).catch(() => undefined)
+        } else if (live.releaseWhenIdle) {
+          await this.evictSessionInstance(tracker.sessionId, live, true).catch(() => undefined)
+        }
+        await tracker.lease?.release().catch(() => undefined)
+        await tracker.releaseQuota().catch(() => undefined)
+      } finally {
+        if (outcomeToResolve !== undefined) {
+          tracker.resolve(outcomeToResolve)
+        }
+        this.notifyIdleWaiters()
+      }
     }
   }
 
+  private async releasePatrolSessionIfIdle(sessionId: string): Promise<void> {
+    await this.sessionLocks.run(sessionId, async () => {
+      await this.evictIfPatrolIdleLocked(sessionId)
+    })
+  }
+
+  private async evictSessionInstance(
+    sessionId: string,
+    expectedLive: LiveSessionState,
+    requireNoListeners: boolean,
+  ): Promise<void> {
+    await this.sessionLocks.run(sessionId, async () => {
+      const current = this.sessions.get(sessionId)
+      if (current !== expectedLive) return
+      if (current.currentTurnId !== null || current.activeRefs > 0) return
+      if (requireNoListeners && (this.listeners.get(sessionId)?.size ?? 0) > 0) return
+      await this.evictLiveSessionLocked(sessionId)
+    })
+  }
+
+  private async evictIfPatrolIdleLocked(sessionId: string, expectedLive?: LiveSessionState): Promise<void> {
+    const live = this.sessions.get(sessionId)
+    if (live === undefined || !live.releaseWhenIdle) return
+    if (expectedLive !== undefined && live !== expectedLive) return
+    if (live.currentTurnId !== null || live.activeRefs > 0) return
+    if ((this.listeners.get(sessionId)?.size ?? 0) > 0) return
+    await this.evictLiveSessionLocked(sessionId)
+  }
+
   private async evictLiveSession(sessionId: string): Promise<void> {
+    await this.sessionLocks.run(sessionId, async () => {
+      await this.evictLiveSessionLocked(sessionId)
+    })
+  }
+
+  private async evictLiveSessionLocked(sessionId: string): Promise<void> {
     const live = this.sessions.get(sessionId)
     if (live === undefined) return
     this.sessions.delete(sessionId)
     await live.handle.dispose().catch(() => undefined)
+    await this.config.mysqlPersistence.closeWriter(sessionId).catch(() => undefined)
     await live.mcpBinding.close().catch(() => undefined)
   }
 
@@ -1632,30 +1795,14 @@ export class EnterpriseExecutionCoordinator extends Service {
     }
 
     if (event.type === 'tool/result') {
-      const isErr = event.data.error !== undefined
-      const msg = event.data.message
-      const meta = tracker.toolCallMeta.get(msg.toolCallId)
-      const toolName = meta?.name ?? 'unknown'
-      const rawArgs = meta?.args ?? {}
-      tracker.toolCalls.push({
-        callId: msg.toolCallId,
-        name: toolName,
-        arguments: rawArgs,
-        status: isErr ? 'failed' : 'completed',
-        result: msg.content,
-      })
-      this.emitToListeners(live.record.sessionId, {
+      const { summary, sseEvent } = projectToolResultEvent({
         sessionId: live.record.sessionId,
         turnId: tracker.turnId,
-        sequence: event.seq,
-        type: 'tool_result',
-        time,
-        data: {
-          callId: msg.toolCallId,
-          name: toolName,
-          status: isErr ? 'failed' : 'completed',
-        },
+        event,
+        meta: tracker.toolCallMeta.get(event.data.message.toolCallId),
       })
+      tracker.toolCalls.push(summary)
+      this.emitToListeners(live.record.sessionId, sseEvent)
       return
     }
 
@@ -1709,12 +1856,9 @@ export class EnterpriseExecutionCoordinator extends Service {
   }
 
   private async disposeAllSessions(): Promise<void> {
-    const handles = [...this.sessions.values()]
-    this.sessions.clear()
-    await Promise.allSettled(handles.map(async (item) => {
-      await item.handle.dispose()
-      await item.mcpBinding.close()
-    }))
+    const sessionIds = [...this.sessions.keys()]
+    this.listeners.clear()
+    await Promise.allSettled(sessionIds.map(id => this.evictLiveSession(id)))
   }
 
   private assertAccepting(): void {
@@ -1740,6 +1884,12 @@ export class EnterpriseExecutionCoordinator extends Service {
       this.idleWaiters.clear()
     }
   }
+}
+
+function resetPatrolReviewState(state: PatrolReviewTurnState): void {
+  state.submission = null
+  state.structuredOutput = null
+  state.error = null
 }
 
 function parseToolArguments(raw: string): Readonly<Record<string, unknown>> {
@@ -1851,6 +2001,45 @@ function buildFailedResult(
   }
 }
 
+/**
+ * Project one DSH `tool/result` session event into both the terminal `turn.evidence.toolCalls` summary
+ * and the live SSE `tool_result` event using DSH `message.isError` and optional `data.error` semantics.
+ * @param params - owning session/turn metadata, cached tool-call arguments, and the DSH `tool/result` event.
+ * @returns projected terminal summary and live SSE event carrying consistent `'completed' | 'failed'` status.
+ */
+export function projectToolResultEvent(params: {
+  readonly sessionId: string
+  readonly turnId: string
+  readonly event: SessionEvent<'tool/result'>
+  readonly meta?: { readonly name: string; readonly args: Readonly<Record<string, unknown>> } | undefined
+}): { readonly summary: TurnToolCallSummary; readonly sseEvent: RuntimeEventDto } {
+  const status = resolveToolResultStatus(params.event.data)
+  const msg = params.event.data.message
+  const toolName = params.meta?.name ?? 'unknown'
+  const rawArgs = params.meta?.args ?? {}
+  return {
+    summary: {
+      callId: msg.toolCallId,
+      name: toolName,
+      arguments: rawArgs,
+      status,
+      result: msg.content,
+    },
+    sseEvent: {
+      sessionId: params.sessionId,
+      turnId: params.turnId,
+      sequence: params.event.seq,
+      type: 'tool_result',
+      time: new Date(params.event.time).toISOString(),
+      data: {
+        callId: msg.toolCallId,
+        name: toolName,
+        status,
+      },
+    },
+  }
+}
+
 async function runBoundedSettled<T, R>(
   items: readonly T[],
   maxConcurrency: number,
@@ -1874,16 +2063,4 @@ async function runBoundedSettled<T, R>(
   })
   await Promise.all(runners)
   return results
-}
-
-async function waitWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | undefined> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<undefined>((resolve) => { timer = setTimeout(() => { resolve(undefined) }, timeoutMs) }),
-    ])
-  } finally {
-    if (timer !== undefined) clearTimeout(timer)
-  }
 }

@@ -1,6 +1,7 @@
 /** Shared enterprise domain records, snapshots, and API DTOs. */
 
 import type { EnterpriseErrorDetail } from './errors.ts'
+import type { PatrolReviewSubmission } from './patrol-review.ts'
 import type { PublicProfileSummary } from './profiles.ts'
 import type { PrincipalType } from './tenant.ts'
 
@@ -312,4 +313,54 @@ export interface RuntimeEventDto {
   readonly type: string
   readonly time: string
   readonly data: Readonly<Record<string, unknown>>
+}
+
+/** Durable execution status for one idempotent patrol run in `ent_patrol_run`. */
+export type PatrolRunStatus = 'IN_PROGRESS' | 'WAITING_APPROVAL' | 'COMPLETED' | 'FAILED'
+
+/** Outcome classification of one probe-first patrol evaluation. */
+export type PatrolRunAction = 'SKIPPED_HEALTHY' | 'SUPPRESSED_KNOWN_NOISE' | 'ESCALATED_TO_AGENT'
+
+/** Outcome returned by `POST /v1/patrols/run` and persisted in `ent_patrol_run.outcome_json`. */
+export interface RunPatrolOutcome {
+  readonly patrolRunId?: string | null
+  readonly idempotencyKey?: string | null
+  readonly replayed?: boolean
+  readonly status?: PatrolRunStatus
+  readonly action: PatrolRunAction
+  readonly llmTokensUsed: number
+  readonly breakGlassReason: string | null
+  readonly memoryId: string | null
+  readonly sessionId: string | null
+  readonly turn: TurnResult | null
+  readonly approval?: EnterpriseApprovalRecord | null
+  readonly structuredReview?: PatrolReviewSubmission | null
+  readonly error?: EnterpriseErrorDetail | null
+}
+
+/** Durable patrol request idempotency record stored in `ent_patrol_run`. */
+export interface EnterprisePatrolRunRecord {
+  readonly patrolRunId: string
+  readonly tenantId: string
+  readonly workspaceId: string
+  readonly actorSubject: string
+  readonly actorPrincipalType: PrincipalType
+  readonly logicalTaskKey: string
+  readonly idempotencyKey: string
+  readonly requestHash: string
+  readonly requestId: string
+  readonly status: PatrolRunStatus
+  readonly action: PatrolRunAction | null
+  readonly sessionId: string | null
+  readonly turnId: string | null
+  readonly approvalId: string | null
+  readonly ownerReplicaId: string | null
+  readonly claimEpoch: number
+  readonly outcome: RunPatrolOutcome | null
+  readonly errorCode: string | null
+  readonly errorDetail: EnterpriseErrorDetail | null
+  readonly leaseExpiresAt: string | null
+  readonly createdAt: string
+  readonly updatedAt: string
+  readonly completedAt: string | null
 }

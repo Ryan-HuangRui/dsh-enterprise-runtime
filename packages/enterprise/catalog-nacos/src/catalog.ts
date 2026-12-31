@@ -214,7 +214,7 @@ declare module '@deepseek-ai/cordis' {
 
 /** Live Nacos-backed enterprise Catalog service (`ctx.enterpriseCatalog`). */
 export class EnterpriseCatalogService extends Service {
-  readonly generations = new EnterpriseCatalogGenerations()
+  readonly generations: EnterpriseCatalogGenerations = new EnterpriseCatalogGenerations()
   private readonly state: { unsubscribe: (() => void) | undefined; closed: boolean } = {
     unsubscribe: undefined,
     closed: false,

@@ -23,7 +23,9 @@ services:
       - ../../../packages/enterprise/store-mysql/resources/migrations/002_slice2_governance.sql:/docker-entrypoint-initdb.d/02-slice2-governance.sql:ro
       - ../../../packages/enterprise/store-mysql/resources/migrations/003_slice3_ops_memory.sql:/docker-entrypoint-initdb.d/03-slice3-ops-memory.sql:ro
       - ../../../packages/enterprise/store-mysql/resources/migrations/004_slice4_ha_idempotency.sql:/docker-entrypoint-initdb.d/04-slice4-ha-idempotency.sql:ro
-      - ./mysql-init/02-dml-grants.sql:/docker-entrypoint-initdb.d/05-dml-grants.sql:ro
+      - ../../../packages/enterprise/store-mysql/resources/migrations/005_phase1_patrol_idempotency.sql:/docker-entrypoint-initdb.d/05-phase1-patrol-idempotency.sql:ro
+      - ../../../packages/enterprise/store-mysql/resources/migrations/006_phase1_patrol_fencing_and_cs_scope.sql:/docker-entrypoint-initdb.d/06-phase1-patrol-fencing-and-cs-scope.sql:ro
+      - ./mysql-init/02-dml-grants.sql:/docker-entrypoint-initdb.d/07-dml-grants.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
       interval: 5s

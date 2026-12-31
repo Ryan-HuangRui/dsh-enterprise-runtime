@@ -10,7 +10,7 @@ Choose one of two paths:
   ```sh
   docker compose -f demos/retail-ops-lab/middleware/docker-compose.local.yml up -d
   ```
-- **Option B — Reuse an existing local MySQL + Nacos container** (creates database `ent_runtime`, DML-only user `ent_runtime`, tables from `001_slice1_core.sql`, and Nacos namespace `ent-local`):
+- **Option B — Reuse an existing local MySQL + Nacos container** (creates database `ent_runtime`, DML-only user `ent_runtime`, tables from `001_slice1_core.sql` through `006_phase1_patrol_fencing_and_cs_scope.sql`, and Nacos namespace `ent-local`):
   ```sh
   ./demos/retail-ops-lab/middleware/init-existing-middleware.sh
   ```

@@ -52,6 +52,7 @@ export class EnterpriseMysql extends Service {
     await this.pool.query('SELECT approval_id, tenant_id, workspace_id, session_id, turn_id, status FROM ent_approval LIMIT 0')
     await this.pool.query('SELECT memory_id, tenant_id, workspace_id, fingerprint, status FROM ent_ops_memory LIMIT 0')
     await this.pool.query('SELECT idempotency_id, tenant_id, session_id, turn_id, tool_name, args_hash, status FROM ent_tool_idempotency LIMIT 0')
+    await this.pool.query('SELECT patrol_run_id, tenant_id, workspace_id, actor_subject, actor_principal_type, logical_task_key, idempotency_key, claim_epoch, status FROM ent_patrol_run LIMIT 0')
   }
 
   /** Report whether the pool can reach MySQL and read required schema anchors. */
